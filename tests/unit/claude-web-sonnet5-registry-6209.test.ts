@@ -9,6 +9,8 @@ test("claude-web registry matches the current selectable model set", () => {
   assert.deepEqual(
     ids,
     [
+      // contract changed by the claude-fable-5-2 addition: Fable 5.2 is selectable on claude-web.
+      "claude-fable-5-2",
       "claude-fable-5-1",
       "claude-fable-5",
       "claude-haiku-4-5-20251001",
