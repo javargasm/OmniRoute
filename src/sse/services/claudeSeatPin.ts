@@ -30,7 +30,14 @@ export type SeatCandidate = {
   isActive?: boolean | number | null;
   testStatus?: string | null;
   priority?: number | null;
+  rateLimitedUntil?: string | null;
 };
+
+/** Epoch ms when the seat's cooldown ends, or 0 when it is not cooling. */
+function cooldownEndsAt(seat: SeatCandidate, now: number): number {
+  const until = seat.rateLimitedUntil ? Date.parse(seat.rateLimitedUntil) : NaN;
+  return Number.isFinite(until) && until > now ? until : 0;
+}
 
 /** A seat that can keep serving its owner (cooldowns are temporary and do not count). */
 export function isSeatUsable(seat: SeatCandidate | undefined): seat is SeatCandidate {
@@ -41,15 +48,18 @@ export function isSeatUsable(seat: SeatCandidate | undefined): seat is SeatCandi
 }
 
 /**
- * Pure decision: keep the current pin when its seat is usable and allowed, otherwise
- * pick the usable seat with the fewest bound owners (ties: lower priority, then id).
+ * Pure decision: keep the current pin when its seat is usable and allowed (even while it
+ * cools down), otherwise pick a new seat: not cooling first (or the one whose cooldown
+ * ends soonest), then fewest bound owners, then lower priority, then id.
  */
 export function chooseClaudeSeat(input: {
   currentPin: string | null;
   seats: SeatCandidate[];
   allowedConnectionIds: string[] | null;
   pinCounts: Map<string, number>;
+  now?: number;
 }): { connectionId: string; rebound: boolean } | null {
+  const now = input.now ?? Date.now();
   const allowed = input.allowedConnectionIds?.length ? new Set(input.allowedConnectionIds) : null;
   const usable = input.seats.filter((s) => isSeatUsable(s) && (!allowed || allowed.has(s.id)));
   if (usable.length === 0) return null;
@@ -63,6 +73,7 @@ export function chooseClaudeSeat(input: {
   };
   const [best] = [...usable].sort(
     (a, b) =>
+      cooldownEndsAt(a, now) - cooldownEndsAt(b, now) ||
       load(a.id) - load(b.id) ||
       (a.priority ?? 999) - (b.priority ?? 999) ||
       a.id.localeCompare(b.id)

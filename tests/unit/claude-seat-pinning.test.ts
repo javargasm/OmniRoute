@@ -185,6 +185,22 @@ test("a disabled seat rebinds its key to a usable seat", async () => {
   assert.equal(seatPinsDb.getClaudeSeatPin("claude", key.id)?.connectionId, b.id);
 });
 
+test("a new pin skips a seat that is cooling down", async () => {
+  const a = await seedSeat("seat-a", 1);
+  const b = await seedSeat("seat-b", 2);
+  await providersDb.updateProviderConnection(a.id, {
+    rateLimitedUntil: new Date(Date.now() + 2 * 3_600_000).toISOString(),
+  });
+  const key = await apiKeysDb.createApiKey("user-1", "test");
+  const tokens = stubClaude(() => claudeJson());
+
+  const res = await handleChat(chatRequest(key.key, `hi ${crypto.randomUUID()}`));
+
+  assert.equal(res.status, 200);
+  assert.deepEqual(tokens, [b.token]);
+  assert.equal(seatPinsDb.getClaudeSeatPin("claude", key.id)?.connectionId, b.id);
+});
+
 test("flag off keeps normal account fallback", async () => {
   delete process.env.CLAUDE_SEAT_PINNING_ENABLED;
   const a = await seedSeat("seat-a", 1);
@@ -230,5 +246,45 @@ test("chooseClaudeSeat keeps a usable pin and skips terminal or disallowed seats
       pinCounts: counts,
     }),
     null
+  );
+
+  const now = Date.parse("2026-12-05T18:00:00Z");
+  const cooling = [
+    { id: "c1", priority: 1, rateLimitedUntil: "2026-12-05T20:30:00Z" },
+    { id: "c2", priority: 2, rateLimitedUntil: "2026-12-05T18:10:00Z" },
+    { id: "c3", priority: 3, rateLimitedUntil: null },
+  ];
+  assert.deepEqual(
+    chooseClaudeSeat({
+      currentPin: null,
+      seats: cooling,
+      allowedConnectionIds: null,
+      pinCounts: new Map(),
+      now,
+    }),
+    { connectionId: "c3", rebound: true },
+    "a new pin prefers a seat that is not cooling, whatever its priority"
+  );
+  assert.deepEqual(
+    chooseClaudeSeat({
+      currentPin: null,
+      seats: cooling.slice(0, 2),
+      allowedConnectionIds: null,
+      pinCounts: new Map(),
+      now,
+    }),
+    { connectionId: "c2", rebound: true },
+    "when every seat cools, the one that recovers first wins"
+  );
+  assert.deepEqual(
+    chooseClaudeSeat({
+      currentPin: "c1",
+      seats: cooling,
+      allowedConnectionIds: null,
+      pinCounts: new Map(),
+      now,
+    }),
+    { connectionId: "c1", rebound: false },
+    "an existing pin is kept through its cooldown"
   );
 });
