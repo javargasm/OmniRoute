@@ -108,6 +108,7 @@ import {
   getClaudeCodeVersion,
   CLAUDE_CODE_STAINLESS_VERSION,
   buildUserIdJson,
+  getConversationSessionId,
   getSessionId,
   parseUpstreamMetadataUserId,
   passthroughUpstreamSessionId,
@@ -249,6 +250,8 @@ export type ExecuteInput = {
   validationDispatch?: StrictValidationDispatch;
   /** Request-scoped id for log attribution; absent off the chat path, never fabricated. */
   correlationId?: string | null;
+  /** Resolved client conversation (conversationTracker `conv_*`); scopes the synthesized Claude session id. */
+  conversationId?: string | null;
   /** Delegated Context Editing (Claude only): when enabled, attach the
    * `context_management.clear_tool_uses` strategy so the provider clears stale
    * tool-use blocks server-side. Honored only on the genuine `claude` path. */
@@ -1309,8 +1312,14 @@ export class BaseExecutor {
               : passthroughUpstreamSessionId(
                   clientHeaders as Record<string, string | undefined> | undefined
                 );
-            sessionId = headerSid ?? getSessionId(seed);
             deviceId = resolveCliUserID(psd, seed);
+            const conversationId =
+              typeof input.conversationId === "string" ? input.conversationId.trim() : "";
+            sessionId =
+              headerSid ??
+              (conversationId
+                ? getConversationSessionId(deviceId, conversationId)
+                : getSessionId(seed));
             accountUUID = resolveAccountUUID(psd, seed, activeCredentials?.accessToken);
             identitySource = headerSid
               ? "upstream-header"

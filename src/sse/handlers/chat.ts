@@ -267,6 +267,7 @@ import {
   type ManagedLeaseDispatchContext,
 } from "../services/leaseContext";
 import { resolveConnectionRestrictions } from "../services/connectionRestrictions.ts";
+import { resolveClaudeSeatPin } from "../services/claudeSeatPin.ts";
 
 registerCodexQuotaFetcher();
 registerQuotaTrackersBatch();
@@ -1766,6 +1767,25 @@ async function handleSingleModelChat(
       effectiveAllowedConnections ?? [],
       quotaScope.connectionIds
     );
+  }
+
+  // Claude seat pinning: narrow the pool to this key's seat. A one-seat allowlist (not a
+  // forced id, which is dropped once the seat cools) keeps failures on that seat.
+  if (
+    !hasForcedConnection &&
+    !runtimeOptions.managedLease &&
+    !forceLiveComboTest &&
+    !runtimeOptions.automatedProbe
+  ) {
+    const seat = await resolveClaudeSeatPin({
+      provider,
+      ownerKey: apiKeyInfo?.id ?? null,
+      allowedConnectionIds: effectiveAllowedConnections,
+    });
+    if (seat) {
+      effectiveAllowedConnections = [seat];
+      restrictions.sources = [...restrictions.sources, "claude_seat_pin"];
+    }
   }
 
   const bypassReason = forceLiveComboTest

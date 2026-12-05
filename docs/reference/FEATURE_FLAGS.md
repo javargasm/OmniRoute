@@ -46,7 +46,7 @@ A boolean flag is considered **enabled** when its effective value is `"true"`,
 
 ## Flag Catalog
 
-126 flags across 6 categories. **Default** is the definition default — the value
+127 flags across 6 categories. **Default** is the definition default — the value
 used when neither a DB override nor an environment variable is present.
 
 ### Security (12)
@@ -124,7 +124,7 @@ Invalid enum values and unreadable feature-flag storage fail closed. Neither opt
 priced spend or a failed pricing lookup. Enforcement and the administrator report resolve the
 same effective policy.
 
-### Runtime (62)
+### Runtime (63)
 
 | Key                                            | Type    | Default | Restart | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | ---------------------------------------------- | ------- | ------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -192,6 +192,7 @@ same effective policy.
 | `COMBO_JEV_STRATEGY_ENABLED`                   | boolean | `false` |         | Let combos that use the `jev` strategy ask TypeSafe System One (Jev) which of their models should answer each request (#15279). Every routed request then sends a bounded excerpt of the conversation to api.typesafe.ai and draws paid TypeSafe usage on the configured `typesafe` connection; a stored TypeSafe key alone never turns it on. Off by default: jev combos make no TypeSafe call and keep the operator's preference order.                                                                                                                                                                                                       |
 | `CODEX_SEARCH_AUTO_FALLBACK_ENABLED`           | boolean | `false` |         | Let an automatic web search (no explicit `provider`) use a connected Codex (ChatGPT) account through `codex-search`: as the last resort ahead of the keyless providers when no credentialed search provider is usable, and as the failover alternate (#17933). Each such search spends ChatGPT subscription quota and takes about 10–40 s. Off by default: `codex-search` runs only when a request names it explicitly.                                                                                                                                                                                                                         |
 | `CODE_ASSIST_INELIGIBLE_ONBOARD_LEGACY_TIER`   | boolean | `false` |         | For Antigravity / Code Assist onboarding, an account whose `loadCodeAssist` answer lists `ineligibleTiers` and marks no allowed tier as default onboards with `legacy-tier` instead of its `currentTier` (#18060), matching the Antigravity-Manager `fetch_project_id` order. Not yet confirmed on a real restricted account. Off by default: such an account keeps onboarding with its `currentTier`.                                                                                                                                                                                                                                          |
+| `CLAUDE_SEAT_PINNING_ENABLED`                  | boolean | `false` |         | Claude OAuth: bind every API key to one Claude connection (seat) and keep it there. The first request of a key picks the least-loaded eligible seat; every later request of that key, in every conversation, goes to the same seat, and a failing or cooling seat is never swapped for a sibling mid-conversation (the request waits for, or returns, that seat's own error). The binding moves only when the seat is disabled, removed, banned or expired, or leaves the key's allowlist. Off by default: Claude connections keep the normal routing strategy and account fallback.                                                            |
 
 ### CLI (5)
 
@@ -289,10 +290,10 @@ Returns every flag with its effective value, source, and a summary.
       "requiresRestart": false,
       "warningLevel": "caution",
     },
-    // ... all 126 flags
+    // ... all 127 flags
   ],
   "summary": {
-    "total": 126,
+    "total": 127,
     "active": 0,
     "inactive": 0,
     "overriddenByDb": 0,

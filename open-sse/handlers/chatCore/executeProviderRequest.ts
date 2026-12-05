@@ -128,6 +128,7 @@ export type ExecuteProviderRequestDeps = {
   clientResponseFormat: string | null | undefined;
   connectionId: string | null | undefined;
   contextEditingEnabled?: boolean;
+  conversationId?: string | null;
   correlationId: string | null | undefined;
   credentials: Record<string, unknown> | null | undefined;
   dedupEnabled: boolean;
@@ -185,6 +186,7 @@ export async function executeProviderRequest(
     clientResponseFormat,
     connectionId,
     contextEditingEnabled,
+    conversationId,
     correlationId,
     credentials,
     dedupEnabled,
@@ -411,6 +413,7 @@ export async function executeProviderRequest(
                         skipUpstreamRetry,
                         contextEditing: { enabled: contextEditingEnabled },
                         correlationId,
+                        conversationId,
                       });
                     }),
                 });
@@ -622,6 +625,7 @@ export async function executeProviderRequest(
                             skipUpstreamRetry,
                             contextEditing: { enabled: contextEditingEnabled },
                             correlationId,
+                            conversationId,
                           });
                         }),
                     });

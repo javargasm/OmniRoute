@@ -107,6 +107,21 @@ export function getSessionId(seed: string): string {
   return id;
 }
 
+/**
+ * Session id for one client conversation on one seat. The real CLI mints one UUID per
+ * conversation (`id: RCr() ?? jCe()`, rotated by /clear and resume), so a per-token id
+ * shared by every conversation and API key on a seat is a shape it never produces.
+ * Deterministic (UUIDv4-shaped hash of device id + conversation id): survives token
+ * refreshes and restarts, and the same conversation on another seat gets a different id.
+ */
+export function getConversationSessionId(deviceId: string, conversationId: string): string {
+  const h = createHash("sha256")
+    .update(`claude-session\u0000${deviceId}\u0000${conversationId}`)
+    .digest("hex");
+  const variant = ((parseInt(h[16], 16) & 0x3) | 0x8).toString(16);
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-${variant}${h.slice(17, 20)}-${h.slice(20, 32)}`;
+}
+
 // ---------- Device ID (cliUserID) ----------------------------------------
 
 /** Real CLI uses crypto.randomBytes(32).toString("hex"), persisted to ~/.claude.json. */
