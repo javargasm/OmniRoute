@@ -445,6 +445,17 @@ const CLAUDE_MAX_EFFORT_MIN_VERSION: ReadonlyMap<string, number> = new Map([
   ["sonnet", 406],
   ["haiku", 505],
 ]);
+// Anthropic effort docs (platform.claude.com/docs/en/build-with-claude/effort), `xhigh`
+// row: Fable and Mythos (every version), Opus 4.7+, Sonnet 5+, and Haiku 5.5+.
+// Pre-4 legacy ids and earlier 4.x models reject `xhigh` with HTTP 400. Unknown
+// future Claude families stay allowed so new models are not blocked early.
+const CLAUDE_XHIGH_EFFORT_MIN_VERSION: ReadonlyMap<string, number> = new Map([
+  ["fable", 0],
+  ["mythos", 0],
+  ["opus", 407],
+  ["sonnet", 500],
+  ["haiku", 505],
+]);
 // The docs also list Sonnet 5.5, but it returned a 400 on `max` when it was added
 // (#15035), so it stays capped at xhigh until that is re-verified.
 const CLAUDE_MAX_EFFORT_EXCLUDED_VERSIONS: ReadonlySet<string> = new Set(["sonnet:505"]);
@@ -516,10 +527,17 @@ function findCanonicalClaudeEffortModel(modelId: string): RegistryModel | undefi
   const claudeOffset = claudeMatch[0]?.indexOf("claude") ?? 0;
   const claudeStart = (claudeMatch.index ?? 0) + Math.max(claudeOffset, 0);
   const claudeScopedId = id.slice(claudeStart).replace(/\.(?=\d)/g, "-");
-  const candidates = [claudeScopedId];
-  if (claudeScopedId.endsWith("-thinking")) {
-    candidates.push(claudeScopedId.slice(0, -"-thinking".length));
-  }
+  const candidates: string[] = [];
+  const pushCandidate = (value: string) => {
+    if (value && !candidates.includes(value)) candidates.push(value);
+  };
+  pushCandidate(claudeScopedId);
+  const withoutThinking = claudeScopedId.endsWith("-thinking")
+    ? claudeScopedId.slice(0, -"-thinking".length)
+    : claudeScopedId;
+  pushCandidate(withoutThinking);
+  const withoutDate = withoutThinking.replace(/-\d{8}$/, "");
+  pushCandidate(withoutDate);
 
   const claudeModels = getModelsByProviderId("claude");
   for (const candidate of candidates) {
@@ -553,6 +571,19 @@ function resolveProviderModelList(aliasOrId: string): {
   return { alias, models };
 }
 
+function supportsClaudeXHighByFamilyVersion(modelId: string): boolean | null {
+  const normalized = splitClaudeEffortSuffix(modelId).baseModel.toLowerCase();
+  const claudeMatch = normalized.match(CLAUDE_MODEL_PATTERN);
+  if (!claudeMatch) return null;
+  const claudeScopedId = normalized.slice(claudeMatch.index ?? 0).replace(/^[\/._-]/, "");
+  if (CLAUDE_LEGACY_ID_PATTERN.test(claudeScopedId)) return false;
+  const familyMatch = claudeScopedId.match(CLAUDE_FAMILY_VERSION_PATTERN);
+  const minVersion = familyMatch ? CLAUDE_XHIGH_EFFORT_MIN_VERSION.get(familyMatch[1]) : undefined;
+  if (minVersion === undefined || familyMatch?.[2] === undefined) return true;
+  const version = Number(familyMatch[2]) * 100 + Number(familyMatch[3] ?? 0);
+  return version >= minVersion;
+}
+
 export function supportsXHighEffort(aliasOrId: string, modelId: string): boolean {
   const { models: providerModels } = resolveProviderModelList(aliasOrId);
   const model = providerModels?.find((entry) => entry.id === modelId) || getGlobalModel(modelId);
@@ -563,6 +594,11 @@ export function supportsXHighEffort(aliasOrId: string, modelId: string): boolean
   const canonicalClaudeModel = findCanonicalClaudeEffortModel(modelId);
   if (canonicalClaudeModel?.supportsXHighEffort !== undefined) {
     return canonicalClaudeModel.supportsXHighEffort !== false;
+  }
+
+  const claudeFamilyXHigh = supportsClaudeXHighByFamilyVersion(modelId);
+  if (claudeFamilyXHigh !== null) {
+    return claudeFamilyXHigh;
   }
 
   // Keep explicit false entries as the unsupported-model list. Unlisted models

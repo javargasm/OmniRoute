@@ -101,6 +101,14 @@ export const CLAUDE_FABLE_5_PRICING = {
   cache_creation: 15.0,
 };
 
+export const CLAUDE_FABLE_5_2_PRICING = {
+  input: 8.0,
+  output: 40.0,
+  cached: 0.8,
+  reasoning: 40.0,
+  cache_creation: 10.0,
+};
+
 export const CLAUDE_FABLE_5_1_PRICING = {
   input: 10.0,
   output: 50.0,

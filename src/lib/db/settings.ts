@@ -305,9 +305,9 @@ export async function getSettings() {
     // #9418: Opt-in filter that hides auto/* virtual combos from the /v1/models catalog.
     // User-defined combos are unaffected; routing still works for hidden ids sent explicitly.
     hideAutoCombos: false,
-    // #9418: Opt-in filter that hides no-think/* gateway variants from the /v1/models catalog.
-    // Routing still works for hidden ids sent explicitly.
-    hideNoThinkVariants: false,
+    // #9418: Hides no-think/* gateway variants from the /v1/models catalog (now always
+    // omitted from catalog listings; routing still works for explicit no-think/* requests).
+    hideNoThinkVariants: true,
     // Opt-in: the public /v1/models listing advertises only combos (user combos +
     // auto/*). Catalog-only — explicit provider/model ids still route.
     exposeCombosOnly: false,

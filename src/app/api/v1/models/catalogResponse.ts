@@ -8,10 +8,7 @@
  * mirrors the first time it was written as a duplicate.
  */
 
-import {
-  appendNoThinkingVariants,
-  stripNoThinkingAlias,
-} from "@omniroute/open-sse/utils/noThinkingAlias";
+import { stripNoThinkingAlias } from "@omniroute/open-sse/utils/noThinkingAlias";
 import { appendClaudeEffortVariants } from "@omniroute/open-sse/utils/claudeEffortVariants";
 import { appendSyncedEffortVariants } from "@omniroute/open-sse/utils/syncedEffortVariants";
 import {
@@ -47,7 +44,6 @@ import {
 import { createModelCapabilityResolutionSnapshot } from "@/lib/modelCapabilityResolutionSnapshot";
 import {
   isModelCatalogNamesEnabled,
-  isNoThinkingAliasEnabled,
   isDisableThinkingLevelVariantsEnabled,
   isCatalogMirrorRefinementsEnabled,
 } from "@/shared/utils/featureFlags";
@@ -267,26 +263,9 @@ export async function applyCatalogPostFilters(
     );
   }
 
-  // Advertise no-thinking gateway variants (Fase 8.1). Derived from the already
-  // key-filtered list, so a variant only appears when its real model is permitted.
-  // #9418: skip when hideNoThinkVariants is on — the ids are still routable when
-  // sent explicitly, just not advertised in the catalog. The NO_THINKING_ALIAS_ENABLED
-  // feature flag is the stronger switch: it also stops the ids from routing (see
-  // src/sse/handlers/chat.ts), so nothing is advertised when it is off. Resolved once
-  // here and injected, keeping the open-sse helper I/O-free (one flag read per catalog
-  // build, not one per model).
-  if (!ctx.hideNoThinkVariants) {
-    const beforeNoThinkingVariants = finalModels;
-    finalModels = await filterUnauthorizedAppendedVariants(
-      beforeNoThinkingVariants,
-      appendNoThinkingVariants(
-        beforeNoThinkingVariants,
-        ctx.prefixMode === "canonical" ? ctx.aliasToProviderId : undefined,
-        { featureEnabled: isNoThinkingAliasEnabled() }
-      ),
-      authorizeSyntheticModel
-    );
-  }
+  // Never list synthetic `(no thinking)` / `no-think/*` variants in `/v1/models`
+  // or provider model catalogs for any provider. Explicit `no-think/<provider>/<model>`
+  // request IDs still resolve at chat dispatch via `applyNoThinkingAlias`.
 
   // Advertise `claude/<id>` discovery-mirror aliases so Claude Code's gateway
   // model discovery (which only lists `claude`/`anthropic`-prefixed ids) can see

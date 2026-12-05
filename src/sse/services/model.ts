@@ -19,6 +19,12 @@ import {
 } from "@omniroute/open-sse/services/model.ts";
 import { getLearnedReasoningEffortForModel } from "@omniroute/open-sse/services/learnedReasoningEffortCaps.ts";
 import { REGISTRY } from "@omniroute/open-sse/config/providerRegistry.ts";
+import {
+  splitClaudeEffortSuffix,
+  supportsClaudeMaxEffort,
+  supportsXHighEffort,
+} from "@omniroute/open-sse/config/providerModels.ts";
+import { isKnownClaudeEffortBaseModel } from "@omniroute/open-sse/utils/claudeEffortVariants.ts";
 import { ANTIGRAVITY_MODEL_ALIASES } from "@omniroute/open-sse/config/antigravityModelAliases.ts";
 import { getRegisteredProviderEffortBaseModelId } from "@omniroute/open-sse/utils/registeredEffortVariants.ts";
 import { canGrandfatherProviderPrefix } from "@/lib/providers/providerPrefixCollision";
@@ -193,6 +199,46 @@ function registryFoldDespiteLiveCatalog(
     }
   }
   return null;
+}
+
+/**
+ * Fallback for live-discovered Claude models (e.g. dated or newly launched ids
+ * returned by Anthropic's `/v1/models`, which omits `supportedThinkingEfforts`)
+ * that have no explicit `supportedThinkingEfforts` row in `REGISTRY[providerId]`.
+ * Only accepts suffixes whose base model is present in the live synced catalog
+ * and compatible with the requested tier (`xhigh` / `max` gated per family).
+ */
+function resolveSyncedClaudeEffortFallback(
+  providerId: string,
+  modelId: string,
+  syncedModels: unknown
+): { modelId: string; effort: string | null } {
+  if (providerId !== "claude" && providerId !== "anthropic") {
+    return { modelId, effort: null };
+  }
+  const { baseModel, effort } = splitClaudeEffortSuffix(modelId);
+  if (!effort || !findSyncedModelMeta(syncedModels, baseModel)) {
+    return { modelId, effort: null };
+  }
+  if (!isKnownClaudeEffortBaseModel(baseModel)) {
+    return { modelId, effort: null };
+  }
+  // If the registry entry already declared an authoritative tier list, respect it
+  // (resolveRegistryModelIdAndEffort already rejected tiers outside that list).
+  const registryEntry = findRegistryModel(providerId, baseModel);
+  if (
+    Array.isArray(registryEntry?.supportedThinkingEfforts) &&
+    registryEntry.supportedThinkingEfforts.length > 0
+  ) {
+    return { modelId, effort: null };
+  }
+  if (effort === "xhigh" && !supportsXHighEffort(providerId, baseModel)) {
+    return { modelId, effort: null };
+  }
+  if (effort === "max" && !supportsClaudeMaxEffort(baseModel)) {
+    return { modelId, effort: null };
+  }
+  return { modelId: baseModel, effort };
 }
 
 function findRegistryModel(providerId: string, modelId: string): any {
@@ -449,6 +495,15 @@ async function lookupModelMeta(
       const registryResolution = resolveRegistryModelIdAndEffort(providerId, modelId);
       resolvedModelId = registryResolution.modelId;
       effort = registryResolution.effort;
+      if (!effort && resolvedModelId === modelId) {
+        const claudeSyncedFallback = resolveSyncedClaudeEffortFallback(
+          providerId,
+          modelId,
+          syncedModels
+        );
+        resolvedModelId = claudeSyncedFallback.modelId;
+        effort = claudeSyncedFallback.effort;
+      }
     }
     // Custom models remain explicit operator overrides even when live discovery
     // is authoritative for the provider.

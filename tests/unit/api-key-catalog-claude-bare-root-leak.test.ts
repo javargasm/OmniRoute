@@ -92,7 +92,7 @@ async function catalogIds(apiKey?: string): Promise<string[]> {
 
 const hasPrefix = (ids: string[], prefix: string) => ids.some((id) => id.startsWith(prefix));
 
-test("R1: a cc/* key lists cc/, claude/ and no-think/ variants, not dva/ or ddgw/", async () => {
+test("R1: a cc/* key lists cc/ and claude/ (never no-think/, dva/ or ddgw/)", async () => {
   await seedClaudeCodeConnection();
   await settingsDb.updateSettings({ preferClaudeCodeForUnprefixedClaudeModels: true });
   const key = await restrictedKey("cc-only", ["cc/*"]);
@@ -105,8 +105,7 @@ test("R1: a cc/* key lists cc/, claude/ and no-think/ variants, not dva/ or ddgw
   const ids = await catalogIds(key);
   assert.ok(hasPrefix(ids, "cc/"), "cc/ models are listed");
   assert.ok(hasPrefix(ids, "claude/"), "claude/ models are listed");
-  assert.ok(hasPrefix(ids, "no-think/cc/"), "no-think/cc/ variants are listed");
-  assert.ok(hasPrefix(ids, "no-think/claude/"), "no-think/claude/ variants are listed");
+  assert.equal(hasPrefix(ids, "no-think/"), false, "no-think/ variants are never listed");
   assert.deepEqual(
     ids.filter((id) => /^(no-think\/)?(dva|ddgw)\//.test(id)),
     [],

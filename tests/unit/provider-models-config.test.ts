@@ -125,11 +125,11 @@ test("GitHub Copilot registry reflects the current supported model lineup", () =
   assert.equal(getModelTargetFormat("gh", "kimi-k3"), "openai");
 });
 
-test("verified Anthropic launch catalogs keep Fable 5.1 first", () => {
+test("verified Anthropic launch catalogs keep Fable 5.2 first", () => {
   for (const provider of ["anthropic", "cc", "cw"]) {
     assert.equal(
       getProviderModels(provider)[0]?.id,
-      "claude-fable-5-1",
+      "claude-fable-5-2",
       `${provider} must list the strongest Claude model first`
     );
   }

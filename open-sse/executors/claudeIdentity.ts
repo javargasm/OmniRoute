@@ -14,6 +14,7 @@ import {
   isClaudeOAuthSummarizedThinkingUnredacted,
   shouldSuppressRedactThinking,
 } from "./base/redactThinkingBeta.ts";
+import { isClaudeAdaptiveOnlyModel } from "../services/claudeAdaptiveThinking.ts";
 
 import {
   CLAUDE_CODE_CLIENT_VERSION,
@@ -418,11 +419,15 @@ export function selectBetaFlags(
   const tools = b.tools as unknown[] | undefined;
   const hasTools = Array.isArray(tools) && tools.length > 0;
   const outputCfg = b.output_config as Record<string, unknown> | undefined;
+  const hasOutputConfigEffort =
+    typeof outputCfg?.effort === "string" && outputCfg.effort.trim().length > 0;
   const hasStructuredOutput =
     !!(outputCfg && (outputCfg.format as { type?: string } | undefined)?.type === "json_schema") ||
     !!(b.response_format as { type?: string } | undefined)?.type;
   const isFullAgent = hasTools && hasSystem;
   const effectiveModel = model ?? (typeof b.model === "string" ? b.model : "");
+  const isLegacyHaiku =
+    effectiveModel.toLowerCase().includes("haiku") && !isClaudeAdaptiveOnlyModel(effectiveModel);
   const isHeavyAgent = isFullAgent && isHeavyAgentModel(effectiveModel);
   const isContext1m = isFullAgent && isContext1mModel(effectiveModel);
   // Message-level output_config (per-message effort directive, #14746): Anthropic
@@ -495,6 +500,11 @@ export function selectBetaFlags(
   }
   if (isHeavyAgent && allowHeavy) {
     flags.push("advanced-tool-use-2025-11-20", "effort-2025-11-24");
+  } else if (hasOutputConfigEffort && !isLegacyHaiku) {
+    // Shape-derived effort beta: whenever the body actually carries `output_config.effort`
+    // (e.g. non-tool chat, Fable 5.x, Haiku 5.5, or `-xhigh`/`-max` effort variants), emit
+    // `effort-2025-11-24` without ever force-adding `advanced-tool-use-2025-11-20` (#9505).
+    flags.push("effort-2025-11-24");
   }
   return flags.join(",");
 }

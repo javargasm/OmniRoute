@@ -123,7 +123,11 @@ import { refreshWithRetry, runWithOnPersist, runWithCasGuard } from "../services
 import { createRequestLogger } from "../utils/requestLogger.ts";
 import { createPreparedRequestLogger } from "../utils/providerRequestLogging.ts";
 import { summarizeToolSources } from "../utils/toolSources.ts";
-import { applyClaudeEffortVariant } from "./chatCore/claudeEffortVariant.ts";
+import {
+  applyClaudeEffortVariant,
+  applyResolvedClaudeThinkingEffort,
+  resolveClaudeEffortVariantBase,
+} from "./chatCore/claudeEffortVariant.ts";
 import { applyKimiCodingEffortVariant } from "./chatCore/kimiCodingEffortVariant.ts";
 import {
   getStripTypesForProviderModel,
@@ -821,7 +825,11 @@ async function handleChatCoreInner({
   // original behavior) for the claude/Claude-Code-compatible lane; for any other provider it
   // additionally requires isKnownClaudeEffortBaseModel(baseModel) to verify the base id is a
   // real, effort-capable Claude model before stripping (vertex-claude-catalog-dispatch fix).
+  let effectiveResolvedThinkingEffort = resolvedThinkingEffort;
   {
+    const strippedClaudeVariant = !effectiveResolvedThinkingEffort
+      ? resolveClaudeEffortVariantBase(provider, effectiveModel)
+      : null;
     const effortVariant = applyClaudeEffortVariant({
       provider,
       effectiveModel,
@@ -829,6 +837,9 @@ async function handleChatCoreInner({
       sourceFormat,
     });
     effectiveModel = effortVariant.effectiveModel;
+    if (strippedClaudeVariant?.effort && effectiveModel === strippedClaudeVariant.baseModel) {
+      effectiveResolvedThinkingEffort = strippedClaudeVariant.effort;
+    }
     if (effortVariant.log) {
       log?.info?.("PARAMS", effortVariant.log);
     }
@@ -1236,6 +1247,15 @@ async function handleChatCoreInner({
       body.reasoning_effort === undefined && body.reasoning === undefined &&
       body.output_config === undefined && !reasoningRuleDirective) {
     body = { ...body, reasoning_effort: resolvedThinkingEffort };
+  } else if (effectiveResolvedThinkingEffort) {
+    body = applyResolvedClaudeThinkingEffort({
+      provider,
+      effectiveModel,
+      body,
+      sourceFormat,
+      resolvedThinkingEffort: effectiveResolvedThinkingEffort,
+      hasReasoningRule: Boolean(reasoningRuleDirective),
+    });
   }
 
   // Preserve original body for cache signature — the body variable is mutated

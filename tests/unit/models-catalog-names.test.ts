@@ -102,15 +102,12 @@ test.after(() => {
   fs.rmSync(DATA_DIR, { recursive: true, force: true });
 });
 
-test("stored Kiro names normalize before effort and no-thinking variants", async () => {
+test("stored Kiro names normalize before effort variants and omit no-thinking variants", async () => {
   await seed();
   const entries = await list();
   assert.equal(entries.get("kr/claude-opus-5.5")?.name, "Claude Opus 5.5 (x2.0)");
   assert.equal(entries.get("kr/claude-opus-5.5-max")?.name, "Claude Opus 5.5 (x2.0) (Max)");
-  assert.equal(
-    entries.get("no-think/kr/claude-sonnet-4.6")?.name,
-    "Claude Sonnet 4.6 (no thinking)"
-  );
+  assert.equal(entries.has("no-think/kr/claude-sonnet-4.6"), false);
 });
 
 test("Gemini dashboard aliases resolve node UUIDs in every prefix mode", async () => {

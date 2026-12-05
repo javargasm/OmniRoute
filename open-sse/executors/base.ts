@@ -121,6 +121,10 @@ import {
 } from "./claudeIdentity.ts";
 import { withForcedResponsesUpstream } from "./forceResponsesUpstream.ts";
 import { finalizeClaudeThinkingOptions } from "./claudeThinkingOptions.ts";
+import {
+  isClaudeAdaptiveOnlyModel,
+  reconcileClaudeOAuthThinkingAndEffort,
+} from "../services/claudeAdaptiveThinking.ts";
 import { detachClaudeCodeRewriteTargets } from "./claudeOauthBodyIsolation.ts";
 import {
   mergeUpstreamExtraHeaders,
@@ -1160,6 +1164,12 @@ export class BaseExecutor {
           let appliedEffort: string | null = null;
           let appliedThinking: string | null = null;
 
+          const effectiveTbModel =
+            typeof tb.model === "string" && tb.model.length > 0 ? tb.model : model;
+          const isLegacyHaiku =
+            effectiveTbModel.toLowerCase().includes("haiku") &&
+            !isClaudeAdaptiveOnlyModel(effectiveTbModel);
+
           if (headerEffort === "off") {
             if (tb.output_config && typeof tb.output_config === "object") {
               delete (tb.output_config as Record<string, unknown>).effort;
@@ -1173,10 +1183,21 @@ export class BaseExecutor {
               tb.output_config && typeof tb.output_config === "object"
                 ? (tb.output_config as Record<string, unknown>)
                 : {};
-            if (oc.effort === undefined) {
-              oc.effort = headerEffort;
-              tb.output_config = oc;
-              appliedEffort = headerEffort;
+            if (oc.effort === undefined && !isLegacyHaiku) {
+              const sanitized = sanitizeReasoningEffortForProvider(
+                { output_config: { effort: headerEffort } },
+                this.provider,
+                effectiveTbModel,
+                log
+              ) as Record<string, unknown>;
+              const sanitizedEffort = (
+                sanitized.output_config as Record<string, unknown> | undefined
+              )?.effort;
+              if (typeof sanitizedEffort === "string") {
+                oc.effort = sanitizedEffort;
+                tb.output_config = oc;
+                appliedEffort = sanitizedEffort;
+              }
             }
           }
 
@@ -1211,13 +1232,12 @@ export class BaseExecutor {
             // Generic OpenAI-compatible clients that route through native Claude OAuth
             // must opt in with x-omniroute-thinking; force-injecting adaptive thinking
             // leaks non-standard reasoning replay fields back into those clients.
-            const isHaiku = typeof tb.model === "string" && tb.model.includes("haiku");
             // #5312 RC-B: honor the operator's proxy-level Thinking-Budget mode.
             // `auto` means "strip — let the provider decide", so suppress the default
             // adaptive injection. Passthrough/no-config keeps the native Claude Code
             // behavior (adaptive) so #4633 does not regress (request-side only).
             const tbMode = getThinkingBudgetConfig().mode;
-            if (isHaiku) {
+            if (isLegacyHaiku) {
               // Keep tb.thinking — real Claude Desktop keeps thinking enabled for Haiku
               // (issue #2454). Only strip output_config (effort) which Haiku rejects;
               // context_management is re-paired with the preserved thinking below.
@@ -1247,6 +1267,12 @@ export class BaseExecutor {
               tb.context_management = { edits: [{ type: "clear_thinking_20251015", keep: "all" }] };
             }
           }
+
+          reconcileClaudeOAuthThinkingAndEffort(tb, effectiveTbModel, {
+            effThinking,
+            toolChoiceForced,
+            isLegacyHaiku,
+          });
 
           finalizeClaudeThinkingOptions(
             tb,
