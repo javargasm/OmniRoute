@@ -692,6 +692,8 @@ function isSchemaAlreadyApplied(
         hasColumn(db, "provider_nodes", "daily_quota_reset_timezone") &&
         hasColumn(db, "provider_nodes", "daily_quota_reset_hour")
       );
+    case "177":
+      return hasColumn(db, "provider_connections", "synced_models_at");
     case "178":
       // 178 only exists to give memory_fts_au a WHEN clause. A released ledger slot
       // (#18952) can replay it long after 203 rewrote that trigger, and the replay would
@@ -762,6 +764,12 @@ function isSchemaAlreadyApplied(
         hasColumn(db, "usage_history", "billing_unit") &&
         hasColumn(db, "usage_history", "billing_quantity") &&
         hasColumn(db, "usage_history", "billing_unit_price_usd")
+      );
+    case "20261117162313":
+      // The call-log column healer may have installed it ahead of the migration ledger.
+      return (
+        migration.name === "call_logs_effective_reasoning_effort" &&
+        hasColumn(db, "call_logs", "effective_reasoning_effort")
       );
     case "20261130222148":
       // The call-log column healer may have installed these ahead of the migration ledger.

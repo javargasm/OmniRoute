@@ -65,8 +65,8 @@ function explicitThinkingConfig(
   return {
     thinking: {
       type: thinkingType,
-      ...(budgetTokens && { budget_tokens: budgetTokens }),
-      ...(thinking.max_tokens && { max_tokens: thinking.max_tokens }),
+      ...(budgetTokens ? { budget_tokens: budgetTokens } : {}),
+      ...(thinking.max_tokens ? { max_tokens: thinking.max_tokens } : {}),
     },
   };
 }

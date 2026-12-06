@@ -24,7 +24,7 @@ export const claudeProvider: RegistryEntry = {
   oauth: {
     clientIdEnv: "CLAUDE_OAUTH_CLIENT_ID",
     clientIdDefault: resolvePublicCred("claude_id"),
-    tokenUrl: "https://api.anthropic.com/v1/oauth/token",
+    tokenUrl: "https://platform.claude.com/v1/oauth/token",
   },
   models: [
     {
@@ -126,6 +126,8 @@ export const claudeProvider: RegistryEntry = {
       name: "Claude Sonnet 5",
       contextLength: 1000000,
       maxOutputTokens: 128000,
+      supportsReasoning: true,
+      supportedThinkingEfforts: ["low", "medium", "high", "xhigh", "max"],
       // Sonnet 5 is the first Sonnet-tier model to support xhigh effort — do NOT copy
       // the `supportsXHighEffort: false` from the older claude-sonnet-4-6/4-5 entries.
       supportsXHighEffort: true,
@@ -138,6 +140,7 @@ export const claudeProvider: RegistryEntry = {
       name: "Claude Sonnet 5.5",
       contextLength: 1000000,
       maxOutputTokens: 128000,
+      supportsReasoning: true,
       supportsXHighEffort: true,
       // Sonnet 5.5 caps effort at xhigh. Listing the tiers here makes the
       // executor lower a requested "max" to "xhigh" instead of forwarding it.
@@ -150,6 +153,8 @@ export const claudeProvider: RegistryEntry = {
       supportsXHighEffort: false,
       contextLength: 1000000,
       maxOutputTokens: 64000,
+      supportsReasoning: true,
+      supportedThinkingEfforts: ["low", "medium", "high", "max"],
     },
     {
       id: "claude-sonnet-4-5-20250929",
@@ -157,6 +162,8 @@ export const claudeProvider: RegistryEntry = {
       supportsXHighEffort: false,
       contextLength: 200000,
       maxOutputTokens: 64000,
+      supportsReasoning: true,
+      supportedThinkingEfforts: ["low", "medium", "high"],
     },
     {
       id: "claude-haiku-4-5-20251001",
@@ -170,6 +177,7 @@ export const claudeProvider: RegistryEntry = {
       name: "Claude Haiku 5.5",
       contextLength: 1000000,
       maxOutputTokens: 128000,
+      supportsReasoning: true,
       supportsXHighEffort: true,
       supportedThinkingEfforts: ["low", "medium", "high", "xhigh", "max"],
       unsupportedParams: ["temperature", "top_p", "top_k"],

@@ -137,9 +137,11 @@ test("/v1/models honors a hidden effort variant and a denylisted variant glob", 
   assert.ok(variant, "baseline must advertise the -low variant; do not skip this assertion");
   const prefix = variant.slice(0, variant.indexOf("/"));
 
-  assert.ok(
-    before.some((id) => id.startsWith("no-think/") && id.endsWith("/claude-opus-4-7-low")),
-    "baseline must advertise the no-thinking alias of the -low variant"
+  // hideNoThinkVariants defaults to true, so no `no-think/` alias is advertised at all.
+  assert.equal(
+    before.some((id) => id.startsWith("no-think/")),
+    false,
+    "no-thinking aliases stay hidden by default"
   );
 
   setModelIsHidden("command-code", "claude-opus-4-7-low", true);

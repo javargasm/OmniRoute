@@ -88,3 +88,47 @@ export function normalizeClaudeDisabledThinkingEffort<T extends Record<string, u
     output_config: { ...outputConfig, effort: disabledEffortCap },
   };
 }
+
+// Re-export model-spec predicates so executors can consume them without adding
+// direct `open-sse/executors → src/` edges (check:boundary:ratchet).
+export {
+  isAdaptiveThinkingOnly as isClaudeAdaptiveOnlyModel,
+  getMaxEffortWhenThinkingDisabled as getClaudeDisabledThinkingEffortCap,
+};
+
+/**
+ * Reconcile Claude OAuth `thinking` and `output_config.effort` right before
+ * `finalizeClaudeThinkingOptions` mutates the wire body in place:
+ *   1. When thinking is turned off (`effThinking === "off"` or `thinking.type === "disabled"`),
+ *      clamp `xhigh`/`max` down to `"high"` on models that cap disabled-thinking effort.
+ *   2. When `output_config.effort` is `"xhigh"` or `"max"`, thinking was NOT turned off
+ *      (`effThinking !== "off"` and `!toolChoiceForced`), and `tb.thinking` was omitted,
+ *      attach `{ type: "adaptive" }` so Anthropic does not return HTTP 400
+ *      ("output_config.effort 'xhigh' is not supported when thinking is disabled").
+ */
+export function reconcileClaudeOAuthThinkingAndEffort(
+  tb: Record<string, unknown>,
+  model: string | null | undefined,
+  opts: {
+    effThinking: string | undefined;
+    toolChoiceForced: boolean;
+    isLegacyHaiku: boolean;
+  }
+): void {
+  const oc = asRecord(tb.output_config);
+  const currentEffort = typeof oc?.effort === "string" ? oc.effort.toLowerCase() : "";
+  if (!oc || (currentEffort !== "xhigh" && currentEffort !== "max")) return;
+
+  const thinkingObj = asRecord(tb.thinking);
+  if (opts.effThinking === "off" || thinkingObj?.type === "disabled") {
+    const disabledEffortCap = getMaxEffortWhenThinkingDisabled(model);
+    if (disabledEffortCap) {
+      oc.effort = disabledEffortCap;
+    }
+    return;
+  }
+
+  if (!opts.toolChoiceForced && !opts.isLegacyHaiku && tb.thinking === undefined) {
+    tb.thinking = { type: "adaptive" };
+  }
+}

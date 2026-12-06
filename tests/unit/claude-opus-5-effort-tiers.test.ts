@@ -34,13 +34,14 @@ test("catalog emits effort_tiers for opus 5 even with the canonical fallback ski
 });
 
 test("catalog emits no effort_tiers when the registry entry declares none (fallback skipped)", () => {
-  // claude-sonnet-4-5-20250929 carries no supportedThinkingEfforts in the registry;
-  // with the canonical fallback skipped the helper must not synthesize tiers for it.
-  const declared = getRegistryModelThinkingEfforts("claude", "claude-sonnet-4-5-20250929");
+  // claude-haiku-4-5-20251001 carries no supportedThinkingEfforts in the registry (Sonnet 4.5
+  // declares low/medium/high since the xhigh/max tier change); with the canonical fallback
+  // skipped the helper must not synthesize tiers for it.
+  const declared = getRegistryModelThinkingEfforts("claude", "claude-haiku-4-5-20251001");
   assert.equal(declared, undefined);
   const fields = getThinkingCapabilityFields(
     "claude",
-    "claude-sonnet-4-5-20250929",
+    "claude-haiku-4-5-20251001",
     true,
     declared,
     true

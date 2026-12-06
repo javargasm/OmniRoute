@@ -10,6 +10,17 @@ export const claude_webProvider: RegistryEntry = {
   authHeader: "cookie",
   models: [
     {
+      id: "claude-fable-5-2",
+      name: "Claude Fable 5.2 (web)",
+      toolCalling: false,
+      supportsReasoning: true,
+      supportedThinkingEfforts: ["low", "medium", "high", "xhigh", "max"],
+      supportsXHighEffort: true,
+      supportsVision: true,
+      contextLength: 1000000,
+      maxOutputTokens: 128000,
+    },
+    {
       id: "claude-fable-5-1",
       name: "Claude Fable 5.1 (web)",
       toolCalling: false,

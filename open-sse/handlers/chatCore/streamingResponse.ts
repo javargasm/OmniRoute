@@ -171,6 +171,7 @@ async function runStreamingResponseInner(deps: StreamingDeps) {
     buildUpstreamHeadersForExecute,
     resolveEffectiveServiceTier,
     clientResponseFormat,
+    conversationId,
     correlationId,
     extendedContext,
     executeProviderRequest,
@@ -852,6 +853,7 @@ async function runStreamingResponseInner(deps: StreamingDeps) {
               skipUpstreamRetry: isCombo,
               contextEditing: { enabled: contextEditingEnabled },
               correlationId,
+              conversationId,
             })
           )
         );

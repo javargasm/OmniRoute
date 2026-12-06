@@ -16,6 +16,8 @@ import { splitClaudeEffortSuffix } from "../../config/providerModels.ts";
 import { resolveProviderModelAlias } from "../../services/modelCanonicalization.ts";
 import { isClaudeCodeCompatibleProvider } from "../../services/claudeCodeCompatible.ts";
 import { FORMATS } from "../../translator/formats.ts";
+import { claudeThinkingFromOpenAIRequest } from "../../translator/request/openai-to-claude/thinkingConfig.ts";
+import { fitThinkingToMaxTokens } from "../../translator/request/openai-to-claude/thinkingBudget.ts";
 import { isKnownClaudeEffortBaseModel } from "../../utils/claudeEffortVariants.ts";
 import { isAntigravityLiteralTierModelId } from "../../utils/antigravityLiteralModelIds.ts";
 import { isDevinLiteralModelIdProvider } from "../../utils/devinLiteralModelIds.ts";
@@ -50,6 +52,8 @@ export function resolveClaudeEffortVariantBase(
   provider: string | null | undefined,
   model: string
 ): { baseModel: string; effort: string } | null {
+  // Custom endpoints own their model ids; synthetic tiers resolve via synced metadata.
+  if (provider?.startsWith("openai-compatible-")) return null;
   // Cursor advertises native effort-suffixed ids. Its executor resolves exact
   // live-catalog ids before applying its own suffix fallback; stripping here
   // destroys that information before the executor can see it.
@@ -102,4 +106,74 @@ export function applyClaudeEffortVariant(opts: {
     effectiveModel: resolvedBase,
     log: `Claude effort variant: stripped "-${effort}" → ${resolvedBase} (reasoning_effort=${effort})`,
   };
+}
+
+/**
+ * Propagate an effort level resolved from a Claude effort-variant model id (either by
+ * `getModelInfo` → `resolvedThinkingEffort` or by `applyClaudeEffortVariant`) into the
+ * request body before format translation.
+ *
+ * - Non-Claude source formats (OpenAI Chat / Responses): sets `reasoning_effort`, which
+ *   `openai-to-claude` translates into `thinking` + `output_config.effort`.
+ * - Native Claude source format (`/v1/messages`): NEVER injects `reasoning_effort` (which
+ *   Anthropic rejects with HTTP 400); instead maps via `claudeThinkingFromOpenAIRequest`
+ *   into `output_config.effort` and (when `body.thinking` was omitted) `thinking`.
+ *
+ * Explicit client effort (`reasoning_effort`, `reasoning.effort`, `output_config.effort`)
+ * and active reasoning-routing directives always win.
+ */
+export function applyResolvedClaudeThinkingEffort(opts: {
+  provider: string | null | undefined;
+  effectiveModel: string;
+  body: Record<string, unknown>;
+  sourceFormat: string;
+  resolvedThinkingEffort: string | null | undefined;
+  hasReasoningRule: boolean;
+}): Record<string, unknown> {
+  const { provider, effectiveModel, body, sourceFormat, resolvedThinkingEffort, hasReasoningRule } =
+    opts;
+  if (!resolvedThinkingEffort || hasReasoningRule) return body;
+  const isClaudeEffortProvider =
+    provider === "claude" || provider === "anthropic" || isClaudeCodeCompatibleProvider(provider);
+  if (!isClaudeEffortProvider) return body;
+  if (hasExplicitClaudeEffort(body)) return body;
+
+  if (sourceFormat !== FORMATS.CLAUDE) {
+    return { ...body, reasoning_effort: resolvedThinkingEffort };
+  }
+
+  const mapped = claudeThinkingFromOpenAIRequest(
+    { reasoning_effort: resolvedThinkingEffort },
+    effectiveModel
+  );
+  if (!mapped.effort && !mapped.thinking) return body;
+
+  const next: Record<string, unknown> = { ...body };
+  if (mapped.effort) {
+    const existingOutputConfig =
+      body.output_config &&
+      typeof body.output_config === "object" &&
+      !Array.isArray(body.output_config)
+        ? (body.output_config as Record<string, unknown>)
+        : {};
+    next.output_config = { ...existingOutputConfig, effort: mapped.effort };
+  }
+  if (mapped.thinking && body.thinking === undefined) {
+    const callerMaxTokens = Number(body.max_tokens) || 0;
+    if (mapped.thinking.budget_tokens !== undefined && callerMaxTokens > 0) {
+      const fitted = fitThinkingToMaxTokens(
+        effectiveModel,
+        callerMaxTokens,
+        mapped.thinking,
+        provider
+      );
+      next.max_tokens = fitted.maxTokens;
+      if (fitted.thinking !== undefined) {
+        next.thinking = fitted.thinking;
+      }
+    } else {
+      next.thinking = mapped.thinking;
+    }
+  }
+  return next;
 }
