@@ -168,8 +168,8 @@ test("Claude max effort support follows the Anthropic effort docs and excludes n
   assert.equal(supportsClaudeMaxEffort("claude-sonnet-4-5-20250929"), false);
   assert.equal(supportsClaudeMaxEffort("claude-opus-4-5-20251101"), false);
   assert.equal(supportsClaudeMaxEffort("claude-opus-4-20250514"), false);
-  assert.equal(supportsClaudeMaxEffort("claude-sonnet-5-5"), false);
-  assert.equal(supportsClaudeMaxEffort("claude-sonnet-5.5"), false);
+  assert.equal(supportsClaudeMaxEffort("claude-sonnet-5-5"), true);
+  assert.equal(supportsClaudeMaxEffort("claude-sonnet-5.5"), true);
   assert.equal(supportsClaudeMaxEffort("claude-sonnet-5"), true);
   assert.equal(supportsClaudeMaxEffort("claude-haiku-5-5"), true);
   assert.equal(supportsClaudeMaxEffort("claude-haiku-5.5"), true);

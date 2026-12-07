@@ -142,9 +142,7 @@ export const claudeProvider: RegistryEntry = {
       maxOutputTokens: 128000,
       supportsReasoning: true,
       supportsXHighEffort: true,
-      // Sonnet 5.5 caps effort at xhigh. Listing the tiers here makes the
-      // executor lower a requested "max" to "xhigh" instead of forwarding it.
-      supportedThinkingEfforts: ["low", "medium", "high", "xhigh"],
+      supportedThinkingEfforts: ["low", "medium", "high", "xhigh", "max"],
       unsupportedParams: ["temperature", "top_p", "top_k"],
     },
     {

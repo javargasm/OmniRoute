@@ -111,7 +111,7 @@ export const anthropicProvider: RegistryEntry = {
       id: "claude-sonnet-5-5",
       name: "Claude Sonnet 5.5",
       contextLength: 1048576,
-      supportedThinkingEfforts: ["low", "medium", "high", "xhigh"],
+      supportedThinkingEfforts: ["low", "medium", "high", "xhigh", "max"],
       unsupportedParams: ["temperature", "top_p", "top_k"],
     },
     { id: "claude-sonnet-4.6", name: "Claude Sonnet 4.6" },

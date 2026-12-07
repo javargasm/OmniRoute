@@ -232,13 +232,13 @@ test("/v1/models lists claude-fable-5-2-max, gates -xhigh accurately, and never 
     );
   }
 
-  // Sonnet 5 and Haiku 5.5 advertise -xhigh and -max; Sonnet 5.5 caps at -xhigh
+  // Sonnet 5, Sonnet 5.5, and Haiku 5.5 advertise -xhigh and -max
   assert.equal(ids.has("cc/claude-sonnet-5-xhigh"), true);
   assert.equal(ids.has("cc/claude-sonnet-5-max"), true);
   assert.equal(ids.has("cc/claude-haiku-5-5-xhigh"), true);
   assert.equal(ids.has("cc/claude-haiku-5-5-max"), true);
   assert.equal(ids.has("cc/claude-sonnet-5-5-xhigh"), true);
-  assert.equal(ids.has("cc/claude-sonnet-5-5-max"), false);
+  assert.equal(ids.has("cc/claude-sonnet-5-5-max"), true);
 
   // Dated/older Claude models must NOT list -xhigh; 4.6 still lists -max
   assert.equal(ids.has("cc/claude-opus-4-6-20260205-xhigh"), false);
@@ -285,6 +285,8 @@ test("getModelInfo resolves valid Claude Code -xhigh/-max variants against live 
     ["cc/claude-fable-5-3-max", "claude-fable-5-3", "max"],
     ["cc/claude-sonnet-5-xhigh", "claude-sonnet-5", "xhigh"],
     ["cc/claude-sonnet-5-max", "claude-sonnet-5", "max"],
+    ["cc/claude-sonnet-5-5-xhigh", "claude-sonnet-5-5", "xhigh"],
+    ["cc/claude-sonnet-5-5-max", "claude-sonnet-5-5", "max"],
     ["cc/claude-opus-4-7-xhigh", "claude-opus-4-7", "xhigh"],
     ["cc/claude-opus-4-6-20260205-max", "claude-opus-4-6-20260205", "max"],
     ["cc/claude-sonnet-4-6-max", "claude-sonnet-4-6", "max"],
@@ -302,7 +304,6 @@ test("getModelInfo resolves valid Claude Code -xhigh/-max variants against live 
   for (const rejected of [
     "cc/claude-opus-4-6-20260205-xhigh",
     "cc/claude-sonnet-4-6-xhigh",
-    "cc/claude-sonnet-5-5-max",
     "cc/claude-haiku-4-5-20251001-xhigh",
     "cc/claude-haiku-4-5-20251001-max",
     "cc/claude-opus-5-5-xhigh", // base not in live catalog
@@ -529,4 +530,19 @@ test("Claude OAuth dispatch attaches adaptive thinking, clamps disabled xhigh/ma
   });
   assert.deepEqual(captured[3].body.output_config, { effort: "max" });
   assert.deepEqual(captured[3].body.thinking, { type: "adaptive" });
+
+  // 5) Sonnet 5.5 with output_config.effort=max → preserved as max + adaptive thinking
+  await executor.execute({
+    model: "claude-sonnet-5-5",
+    body: {
+      model: "claude-sonnet-5-5",
+      max_tokens: 4096,
+      output_config: { effort: "max" },
+      messages: [{ role: "user", content: "hello" }],
+    },
+    stream: false,
+    credentials,
+  });
+  assert.deepEqual(captured[4].body.thinking, { type: "adaptive" });
+  assert.deepEqual(captured[4].body.output_config, { effort: "max" });
 });
