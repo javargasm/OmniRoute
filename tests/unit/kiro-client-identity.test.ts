@@ -2,10 +2,15 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { KiroExecutor } from "../../open-sse/executors/kiro.ts";
-import { opaqueTokenFingerprint } from "../../open-sse/utils/opaqueTokenFingerprint.ts";
+import {
+  getKiroAmzUserAgent,
+  getKiroUserAgent,
+} from "../../open-sse/config/providerHeaderProfiles.ts";
 import {
   clearKiroModelCache,
   fetchKiroAvailableModels,
+  KIRO_CLI_USER_AGENT,
+  KIRO_CLI_X_AMZ_USER_AGENT,
 } from "../../open-sse/services/kiroModels.ts";
 import { discoverKiroProfileArnAcrossRegions } from "../../open-sse/services/kiroRegion.ts";
 import { buildProviderHeaders } from "../../open-sse/services/provider.ts";
@@ -28,20 +33,19 @@ const apiKey = "example-api-key";
 
 test.after(() => resetDbInstance());
 
+// The fork pins the Kiro CLI wire identity (KIRO_CLI_VERSION) on every Kiro endpoint; the
+// SDK api name still separates the streaming and runtime clients.
 function identityMatches(
   headersInit: HeadersInit | undefined,
   seed: string,
   client: "streaming" | "runtime"
 ): boolean {
   const headers = new Headers(headersInit);
-  const machineId = opaqueTokenFingerprint(seed);
-  const identity = `KiroIDE-1.4.154-${machineId}`;
-  const metrics = client === "streaming" ? "E" : "N,E";
+  const api = client === "streaming" ? "codewhispererstreaming" : "codewhispererruntime";
   const agent = headers.get("user-agent") ?? "";
   return (
-    headers.get("x-amz-user-agent") === `aws-sdk-js/1.0.0 ${identity}` &&
-    agent.startsWith("aws-sdk-js/1.0.0 ua/2.1 ") &&
-    agent.endsWith(`api/codewhisperer${client}#1.0.0 m/${metrics} ${identity}`) &&
+    headers.get("x-amz-user-agent") === getKiroAmzUserAgent(api) &&
+    agent === getKiroUserAgent(api) &&
     !agent.includes(seed) &&
     !agent.includes(accessToken)
   );
@@ -81,9 +85,16 @@ test("inference and translator send the streaming identity for the authenticated
 
 test("the live catalog advertises the runtime identity", async (t) => {
   t.after(clearKiroModelCache);
+  // Catalog discovery goes through management.<region>.kiro.dev with the Kiro CLI identity.
   const fetchImpl: typeof fetch = async (_url, init) => {
-    if (!identityMatches(init?.headers, account.clientId, "runtime")) return outdatedClient();
-    return Response.json({ models: [{ modelId: "auto", modelName: "Auto" }] });
+    const headers = new Headers(init?.headers);
+    if (
+      headers.get("user-agent") !== KIRO_CLI_USER_AGENT ||
+      headers.get("x-amz-user-agent") !== KIRO_CLI_X_AMZ_USER_AGENT
+    )
+      return outdatedClient();
+    // `auto` is filtered from the catalog (INVALID_MODEL_ID upstream), so use a real model.
+    return Response.json({ models: [{ modelId: "claude-sonnet-5", modelName: "Sonnet 5" }] });
   };
   const result = await fetchKiroAvailableModels({
     accessToken,
@@ -91,7 +102,7 @@ test("the live catalog advertises the runtime identity", async (t) => {
     fetchImpl,
   });
   assert.equal(result.source, "api");
-  assert.equal(result.models[0].id, "auto");
+  assert.equal(result.models[0].id, "claude-sonnet-5");
 });
 
 test("all three quota attempts carry the runtime identity and the external IdP token type", async (t) => {

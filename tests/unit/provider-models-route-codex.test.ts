@@ -158,7 +158,7 @@ test("provider models route merges live Codex models with the local catalog then
     const requestUrl = String(url);
     const headers = new Headers(init?.headers as HeadersInit | undefined);
     if (requestUrl.includes("registry.npmjs.org"))
-      return new Response("registry unavailable", { status: 503 });
+      return Response.json({ name: "@openai/codex", version: DEFAULT_CODEX_CLIENT_VERSION });
     seenRequests.push({
       url: requestUrl,
       authorization: headers.get("authorization"),
