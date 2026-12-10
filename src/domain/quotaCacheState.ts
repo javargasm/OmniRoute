@@ -49,6 +49,8 @@ export interface QuotaCacheEntry {
   codexOwnerEpoch?: string; // opaque durable identity, never credential material
   /** When the latest attested-complete reading was recorded (see isCompleteUsageReading). */
   completeAt?: number;
+  /** Epoch ms when live Claude OAuth response headers reported an active exhausted window. */
+  claudeHeaderExhaustedAt?: number;
 }
 
 // #14359 — a park is trusted at most EXHAUSTED_MAX_PARK_MS past its observation; a far weekly-window reset must not block for days.

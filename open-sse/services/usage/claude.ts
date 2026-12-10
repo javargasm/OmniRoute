@@ -29,6 +29,7 @@ import {
   normalizeClaudeUsageQuotas,
   type NormalizedClaudeUsageQuotas,
 } from "./claudeQuota.ts";
+import type { UsageQuota } from "./quota.ts";
 
 /** Run one usage request through the proxy when an id is present, else directly. */
 async function proxiedOrDirect(
@@ -120,37 +121,111 @@ const UNIFIED_WINDOWS = [
   ["7d", "seven_day"],
 ] as const;
 
+export type ClaudeUsageHeaderEvent = {
+  connectionId: string;
+  quotas: Record<string, UsageQuota>;
+  statusRejected: boolean;
+  observedAt: number;
+};
+
+export type ClaudeUsageHeaderObserver = (event: ClaudeUsageHeaderEvent) => void;
+
+declare global {
+  var __omnirouteClaudeUsageHeaderObserver: ClaudeUsageHeaderObserver | undefined;
+}
+
+/** Register a domain-layer sink for live Claude OAuth response quota headers (chunk-shared, cycle-free). */
+export function registerClaudeUsageHeaderObserver(
+  observer: ClaudeUsageHeaderObserver | null
+): void {
+  globalThis.__omnirouteClaudeUsageHeaderObserver = observer ?? undefined;
+}
+
+function parseUnifiedResetIso(
+  headers: Headers,
+  windowSuffix: "5h" | "7d",
+  fallbackUnifiedReset: boolean
+): string | null {
+  const specific = Number(headers.get(`anthropic-ratelimit-unified-${windowSuffix}-reset`));
+  if (Number.isFinite(specific) && specific > 0) return new Date(specific * 1000).toISOString();
+  if (!fallbackUnifiedReset) return null;
+  const generic = Number(headers.get("anthropic-ratelimit-unified-reset"));
+  return Number.isFinite(generic) && generic > 0 ? new Date(generic * 1000).toISOString() : null;
+}
+
+function readRejectedUnifiedWindows(headers: Headers): {
+  statusRejected: boolean;
+  rejectedFields: Set<"five_hour" | "seven_day">;
+} {
+  const statusRejected =
+    (headers.get("anthropic-ratelimit-unified-status") ?? "").trim().toLowerCase() === "rejected";
+  const rejectedFields = new Set<"five_hour" | "seven_day">();
+  for (const [suffix, field] of UNIFIED_WINDOWS) {
+    if (
+      (headers.get(`anthropic-ratelimit-unified-${suffix}-status`) ?? "").trim().toLowerCase() ===
+      "rejected"
+    ) {
+      rejectedFields.add(field);
+    }
+  }
+  if (statusRejected) {
+    const claim = (headers.get("anthropic-ratelimit-unified-representative-claim") ?? "")
+      .trim()
+      .toLowerCase();
+    if (claim === "five_hour" || claim === "5h") rejectedFields.add("five_hour");
+    else if (claim === "seven_day" || claim === "7d") rejectedFields.add("seven_day");
+  }
+  return { statusRejected: statusRejected || rejectedFields.size > 0, rejectedFields };
+}
+
 /**
  * Remember the plan-window utilization Anthropic reports on every OAuth response
- * (`anthropic-ratelimit-unified-{5h,7d}-utilization` 0..1 and `-reset` epoch seconds).
- * `/api/oauth/usage` allows only a few calls per credential per hour and a refused call
- * restarts its hour, so these headers are the reliable, free source of the same numbers.
+ * (`anthropic-ratelimit-unified-{5h,7d}-utilization` 0..1 and `-reset` epoch seconds, plus
+ * rejection headers on 429 quota walls). `/api/oauth/usage` allows only a few calls per
+ * credential per hour and a refused call restarts its hour, so these headers are the
+ * reliable, free source of the same numbers.
  */
 export function observeClaudeUsageHeaders(
   accessToken: string | undefined,
   headers: Headers | null | undefined,
-  now: number = Date.now()
+  now: number = Date.now(),
+  connectionId?: string | null
 ): void {
   if (!accessToken || !headers || typeof headers.get !== "function") return;
   const body: Record<string, unknown> = {};
+  const { statusRejected, rejectedFields } = readRejectedUnifiedWindows(headers);
   for (const [suffix, field] of UNIFIED_WINDOWS) {
     const raw = headers.get(`anthropic-ratelimit-unified-${suffix}-utilization`);
     const utilization = raw === null || raw.trim() === "" ? Number.NaN : Number(raw);
-    if (!Number.isFinite(utilization) || utilization < 0) continue;
-    const reset = Number(headers.get(`anthropic-ratelimit-unified-${suffix}-reset`));
+    const rejected = rejectedFields.has(field);
+    if (!rejected && (!Number.isFinite(utilization) || utilization < 0)) continue;
     body[field] = {
-      utilization: Math.min(100, Math.round(utilization * 10_000) / 100),
-      resets_at: Number.isFinite(reset) && reset > 0 ? new Date(reset * 1000).toISOString() : null,
+      utilization: rejected ? 100 : Math.min(100, Math.round(utilization * 10_000) / 100),
+      resets_at: parseUnifiedResetIso(headers, suffix, rejected),
     };
   }
   if (Object.keys(body).length === 0) return;
   observedUsage.set(hashClaudeCredential(accessToken), { body, observedAt: now });
+  const normalizedConnId = typeof connectionId === "string" ? connectionId.trim() : "";
+  const observer = globalThis.__omnirouteClaudeUsageHeaderObserver;
+  if (normalizedConnId && observer) {
+    try {
+      observer({
+        connectionId: normalizedConnId,
+        quotas: normalizeClaudeUsageQuotas(body).quotas,
+        statusRejected,
+        observedAt: now,
+      });
+    } catch {
+      // Best-effort cache sync must never disrupt upstream response handling.
+    }
+  }
 }
 
 /** When the endpoint read behind `usage` was taken (NaN when unknown, 0 when there is none). */
 function endpointReadAt(usage: ClaudeUsageResult, cached: CachedClaudeUsage | undefined): number {
   if (usage._stale) return Date.parse(String(usage._staleSince));
-  return usage.quotas ? (cached?.fetchedAt ?? 0) : 0;
+  return usage.quotas && Object.keys(usage.quotas).length > 0 ? (cached?.fetchedAt ?? 0) : 0;
 }
 
 /** Per-model weekly windows only come from the endpoint: keep them while that read is recent. */

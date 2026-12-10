@@ -213,7 +213,7 @@ import * as agyLease from "../services/antigravityLeaseLifecycle";
 import { shouldIsolateProbeFailures } from "@/shared/utils/probeOrigin";
 import { getCircuitBreaker, isLocalStreamLifecycleError } from "../../shared/utils/circuitBreaker";
 import { maybeMarkChatAccountExhaustedFrom429 } from "../services/chatQuotaExhaustion";
-import { markQuotaHealthy } from "../../domain/quotaCache";
+import { hasRecentClaudeHeaderExhaustion, markQuotaHealthy } from "../../domain/quotaCache";
 import {
   canReusePreselectedChatCredentials,
   getChatCredentialExclusions,
@@ -290,7 +290,11 @@ import {
   resolveScopedConnectionRestrictions,
 } from "../services/connectionRestrictions.ts";
 import { resolveAntigravityClientEffortRoute } from "../services/antigravityClientEffortRouting.ts";
-import { resolveClaudeSeatPin } from "../services/claudeSeatPin.ts";
+import {
+  isClaudeQuotaExhaustionFailure,
+  rebindClaudeSeatPinOnQuotaExhausted,
+  resolveClaudeSeatPin,
+} from "../services/claudeSeatPin.ts";
 
 registerCodexQuotaFetcher();
 registerQuotaTrackersBatch();
@@ -1834,10 +1838,12 @@ async function handleSingleModelChat(
     apiKeyInfo?.allowedQuotas,
     antigravityEffort?.connectionIds
   );
-  let effectiveAllowedConnections = restrictions.allowedConnections;
+  const baseAllowedConnections = restrictions.allowedConnections;
+  let effectiveAllowedConnections = baseAllowedConnections;
+  let claudeSeatPinned = false;
 
-  // Claude seat pinning: narrow the pool to this key's seat. A one-seat allowlist (not a
-  // forced id, which is dropped once the seat cools) keeps failures on that seat.
+  // Claude seat pinning: narrow the pool to this key's seat so transient errors stay on
+  // one seat, while rebinding to a healthy sibling when the seat exhausts its quota.
   if (
     !hasForcedConnection &&
     !runtimeOptions.managedLease &&
@@ -1847,10 +1853,12 @@ async function handleSingleModelChat(
     const seat = await resolveClaudeSeatPin({
       provider,
       ownerKey: apiKeyInfo?.id ?? null,
-      allowedConnectionIds: effectiveAllowedConnections,
+      allowedConnectionIds: baseAllowedConnections,
+      requestedModel: model,
     });
     if (seat) {
       effectiveAllowedConnections = [seat];
+      claudeSeatPinned = true;
       restrictions.sources = [...restrictions.sources, "claude_seat_pin"];
     }
   }
@@ -2571,7 +2579,12 @@ async function handleSingleModelChat(
       if (result.success) {
         if (isCodexResponseCurrent(result.response, true)) {
           clearModelLock(provider, servedConnectionId, model);
-          markQuotaHealthy(servedConnectionId);
+          if (!(
+            resolveProviderId(provider) === "claude" &&
+            hasRecentClaudeHeaderExhaustion(servedConnectionId, proxyStartTime)
+          )) {
+            markQuotaHealthy(servedConnectionId);
+          }
         }
         // Acquired probes were settled inside execute(); other successes settle here or in combo.
         if (
@@ -3191,6 +3204,22 @@ async function handleSingleModelChat(
       // stream-readiness / pre-response-timeout and account-semaphore paths above
       // already apply.
       if (shouldFallback && !hasForcedConnection) {
+        if (
+          claudeSeatPinned &&
+          isClaudeQuotaExhaustionFailure(provider, result.status, errorStr, failureKind)
+        ) {
+          const nextSeat = await rebindClaudeSeatPinOnQuotaExhausted({
+            provider,
+            ownerKey: apiKeyInfo?.id ?? null,
+            failedConnectionId: credentials.connectionId,
+            allowedConnectionIds: baseAllowedConnections,
+            excludedConnectionIds: new Set([...excludedConnectionIds, credentials.connectionId]),
+            requestedModel: model,
+          });
+          if (nextSeat) {
+            effectiveAllowedConnections = [nextSeat];
+          }
+        }
         if (Number.isFinite(cooldownMs) && cooldownMs > 0) {
           lastCooldownMs = cooldownMs;
           requestRetryLastCooldownMs = cooldownMs;

@@ -3,6 +3,7 @@ import {
   getCachedClaudeQuotaScopeDecision,
   markAccountExhaustedFrom429,
 } from "@/domain/quotaCache";
+import { unmarkQuotaHealthy } from "@/domain/quotaCacheState";
 import type { FailureKind } from "@/shared/utils/classify429";
 import { shouldIsolateProbeFailures } from "@/shared/utils/probeOrigin";
 
@@ -26,15 +27,24 @@ export async function maybeMarkChatAccountExhaustedFrom429(input: {
       input.passthroughModels,
       input.failureKind,
       input.errorText
-    ) ||
-    getCachedClaudeQuotaScopeDecision({
-      connectionId: input.connectionId,
-      provider: input.provider,
-      status: input.status,
-      errorText: input.errorText,
-      model: input.model,
-    }).evidence !== "none"
+    )
   ) {
+    return;
+  }
+
+  const claudeScope = getCachedClaudeQuotaScopeDecision({
+    connectionId: input.connectionId,
+    provider: input.provider,
+    status: input.status,
+    errorText: input.errorText,
+    model: input.model,
+  });
+  if (claudeScope.evidence !== "none") {
+    // A real connection-scoped quota 429 must still clear any 30m healthy override
+    // even when cached Claude windows already provide the exact reset scope.
+    if (claudeScope.scope === "connection" && !(await shouldIsolateProbeFailures())) {
+      unmarkQuotaHealthy(input.connectionId);
+    }
     return;
   }
 
