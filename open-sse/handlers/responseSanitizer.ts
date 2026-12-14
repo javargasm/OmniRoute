@@ -310,7 +310,11 @@ export function sanitizeResponsesApiResponse(body: unknown): unknown {
     error: responseRoot.error ?? null,
   };
 
-  const output = sanitizeResponsesOutput(responseRoot.output);
+  const defaultMessageStatus =
+    sanitized.status === "incomplete" || sanitized.status === "in_progress"
+      ? sanitized.status
+      : "completed";
+  const output = sanitizeResponsesOutput(responseRoot.output, defaultMessageStatus);
 
   // Some upstreams return a shorthand Responses body that carries the answer only
   // in `output_text` with an empty/absent `output[]`. Synthesize a message item so
@@ -325,6 +329,7 @@ export function sanitizeResponsesApiResponse(body: unknown): unknown {
       id: "msg_0",
       type: "message",
       role: "assistant",
+      status: defaultMessageStatus,
       content: [{ type: "output_text", text: responseRoot.output_text.trim() }],
     });
   }
@@ -846,14 +851,21 @@ function sanitizeResponsesStreamingEvent(parsedRecord: JsonRecord): JsonRecord {
   return sanitized;
 }
 
-function sanitizeResponsesOutput(output: unknown): JsonRecord[] {
+function sanitizeResponsesOutput(
+  output: unknown,
+  defaultMessageStatus: string = "completed"
+): JsonRecord[] {
   if (!Array.isArray(output)) return [];
 
   return output
-    .map((item, index) => sanitizeResponsesOutputItem(item, index))
+    .map((item, index) => sanitizeResponsesOutputItem(item, index, defaultMessageStatus))
     .filter((item): item is JsonRecord => item !== null);
 }
-function sanitizeResponsesOutputItem(item: unknown, index: number): JsonRecord | null {
+function sanitizeResponsesOutputItem(
+  item: unknown,
+  index: number,
+  defaultMessageStatus: string = "completed"
+): JsonRecord | null {
   const itemRecord = toRecord(item);
   if (!itemRecord) return null;
 
@@ -861,11 +873,13 @@ function sanitizeResponsesOutputItem(item: unknown, index: number): JsonRecord |
 
   if (type === "message") {
     const content = sanitizeResponsesMessageContent(itemRecord.content);
+    const status = toString(itemRecord.status) || defaultMessageStatus;
     // prettier-ignore
     const sanitized: JsonRecord = {
       id: toString(itemRecord.id) || `msg_${index}`,
       type: "message",
       role: toString(itemRecord.role) || "assistant",
+      status,
       content, ...(itemRecord.phase ? { phase: toString(itemRecord.phase) } : {}),
     };
     return sanitized;
@@ -1062,7 +1076,7 @@ function convertOpenAIResponseToResponses(openaiResponse: JsonRecord): JsonRecor
       id: `msg_${responseId}_0`,
       type: "message",
       role: toString(message.role) || "assistant",
-      ...(incompleteReason ? { status: "incomplete" } : {}),
+      status: incompleteReason ? "incomplete" : "completed",
       content:
         messageContent.length > 0
           ? messageContent
