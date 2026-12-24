@@ -1385,6 +1385,7 @@ async function fetchLiveProviderLimitsWithOptions(
     await addCodexResetCreditExpirations(connection, result.usage, result.proxyConfig);
   }
 
+  let quotaObservationConflict = false;
   return runWithCodexConnectionFence(codexFence, async () => {
     assertCodexOperationCurrent(connectionId);
     if (connection.provider === "codex") {
@@ -1392,7 +1393,10 @@ async function fetchLiveProviderLimitsWithOptions(
         connection.id,
         result.usage,
         connection.providerSpecificData,
-        readStartedAt
+        readStartedAt,
+        () => {
+          quotaObservationConflict = true;
+        }
       );
       if (data) connection = { ...connection, providerSpecificData: data };
       connection = await syncCodexPlanFromUsage(connection, result.usage, (id, fields) => {
@@ -1400,7 +1404,12 @@ async function fetchLiveProviderLimitsWithOptions(
         return mergeConnectionProviderSpecificData(id, fields);
       });
     }
-    if (!result.usage._stale && !result.usage.message && isRecord(result.usage.quotas)) {
+    if (
+      !result.usage._stale &&
+      !result.usage.message &&
+      isRecord(result.usage.quotas) &&
+      !quotaObservationConflict
+    ) {
       setQuotaCache(
         connectionId,
         connection.provider,

@@ -478,7 +478,8 @@ function isAccountScopedAuthErrorCode(code: string): boolean {
 export function isRequestScopedUpstreamFailure(error?: {
   code?: string | null;
   type?: string | null;
-  status?: number | null;
+  /** Upstream HTTP status, when the caller has it. */
+  status?: number | string | null;
 }): boolean {
   const code = typeof error?.code === "string" ? error.code.toLowerCase() : "";
   const type = typeof error?.type === "string" ? error.type.toLowerCase() : "";

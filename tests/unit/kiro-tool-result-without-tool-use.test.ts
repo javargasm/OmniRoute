@@ -2,6 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 const { buildKiroPayload } = await import("../../open-sse/translator/request/openai-to-kiro.ts");
+const { toKiroToolUseId } =
+  await import("../../open-sse/translator/request/openai-to-kiro/messageHelpers.ts");
 
 const CREDENTIALS = {
   accessToken: "test-token",
@@ -126,5 +128,7 @@ test("a result that matches the previous assistant turn stays a toolResult", () 
     { role: "tool", tool_call_id: "A", content: "res A" },
     { role: "user", content: "next" },
   ]);
-  assert.deepEqual(pairs(payload), [{ resultIds: ["A"], useIds: ["A"] }]);
+  // Ids are canonicalized to `tooluse_*` on the wire; the pairing is what matters.
+  const id = toKiroToolUseId("A");
+  assert.deepEqual(pairs(payload), [{ resultIds: [id], useIds: [id] }]);
 });

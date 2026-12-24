@@ -11,13 +11,13 @@
  *   Authorization: Bearer <accessToken>
  *   → { models: [ { modelId, modelName?, tokenLimits?: { maxInputTokens, maxOutputTokens } } ] }
  *
- * Requests mirror the Kiro IDE (1.4.178 and later): the same Kiro IDE identity as inference,
- * `profileArn` sent whenever the connection has one, and `nextToken` pages followed
- * (see fetchKiroAvailableModels for the attempt order):
- *   - `origin=AI_EDITOR` alone serves Builder ID / social logins without a profileArn.
+ * This works for both "simple" Builder ID / social logins and AWS IAM Identity
+ * Center accounts:
+ *   - `origin=AI_EDITOR` alone is the universal call (Builder ID / IdC).
+ *   - `profileArn` is only sent for desktop-style accounts that have one, and only
+ *     as a retry, because sending it for Builder ID can yield 403.
  *   - The endpoint is region-matched (IdC tokens are region-bound, e.g.
  *     eu-central-1) with a us-east-1 fallback (the legacy CodeWhisperer home region).
- *   - Kiro filters the list by egress region; the list returned is the one to keep.
  *
  * A safe fallback to the static registry catalog is preserved so model import
  * never breaks when the account is offline / unauthenticated / token-expired.
@@ -31,29 +31,60 @@ import { opaqueTokenFingerprint } from "../utils/opaqueTokenFingerprint.ts";
  * the operator, so it must not carry what the upstream sent.
  */
 type DiscoveryFailure = { status?: number; code?: string };
-
-import { v4 as uuidv4 } from "uuid";
-
 import {
   isExternalIdpAuthMethod,
   KIRO_EXTERNAL_IDP_TOKEN_TYPE_HEADER,
   KIRO_EXTERNAL_IDP_TOKEN_TYPE_VALUE,
 } from "./kiroExternalIdp.ts";
-import { discoverKiroProfileArnAcrossRegions, resolveKiroRuntimeRegion } from "./kiroRegion.ts";
-import { fixedKiroProfileArn } from "./kiroFixedProfile.ts";
-import { buildKiroIdentityHeaders } from "../shared/kiroIdentity.ts";
-import { supportsKiroAdaptiveThinking } from "../translator/request/openai-to-kiro/adaptiveThinking.ts";
+import { DEFAULT_PROFILE_ARN, resolveKiroRuntimeRegion } from "./kiroRegion.ts";
+import { KIRO_CLI_VERSION } from "../config/providerHeaderProfiles.ts";
+import { getProviderModels } from "../config/providerModels.ts";
+import { formatKiroModelName } from "../utils/kiroModelName.ts";
+import { supportsKiroNativeReasoning } from "../translator/request/openai-to-kiro/adaptiveThinking.ts";
+import {
+  parseKiroModelCapabilities,
+  recordKiroModelCapabilities,
+} from "./kiroModelCapabilities.ts";
 
 type RawRecord = Record<string, unknown>;
 
-// The Kiro IDE stops after 10 pages (agent extension 1.1.939).
+export const KIRO_CLI_ORIGIN = "KIRO_CLI";
+export const KIRO_CLI_USER_AGENT =
+  process.env.KIRO_CUSTOM_USER_AGENT ||
+  `aws-sdk-rust/1.3.15 ua/2.1 api/codewhispererruntime/0.1.17975 os/macos lang/rust/1.92.0 md/appVersion-${KIRO_CLI_VERSION} app/AmazonQ-For-CLI`;
+export const KIRO_CLI_X_AMZ_USER_AGENT = `${KIRO_CLI_USER_AGENT} m/F,C`;
+
+export const KIRO_MANAGEMENT_TARGET = {
+  listAvailableProfiles: "AmazonCodeWhispererService.ListAvailableProfiles",
+  listAvailableModels: "AmazonCodeWhispererService.ListAvailableModels",
+} as const;
+
+export const KIRO_MANAGEMENT_BASE_HEADERS = {
+  "Content-Type": "application/x-amz-json-1.0",
+  "user-agent": KIRO_CLI_USER_AGENT,
+  "x-amz-user-agent": KIRO_CLI_X_AMZ_USER_AGENT,
+  "x-amzn-codewhisperer-optout": "true",
+  Accept: "*/*",
+  "accept-encoding": "gzip",
+  "amz-sdk-request": "attempt=1; max=3",
+  Pragma: "no-cache",
+  "Cache-Control": "no-cache",
+} as const;
+
 const KIRO_CATALOG_MAX_PAGES = 10;
-// Auth methods bound to a Q Developer profile that may have been stored without its ARN.
-const KIRO_PROFILE_LOOKUP_AUTH_METHODS = new Set(["idc", "imported"]);
-// Builder ID and GitHub/Google logins use the Kiro IDE's fixed profile (kiroFixedProfile.ts).
 const CACHE_TTL_MS = 5 * 60 * 1000;
 
 const catalogCache = new Map<string, { expiresAt: number; models: KiroModel[] }>();
+
+/**
+ * `ListAvailableModels` advertises this pseudo-model, but Kiro rejects it on
+ * GenerateAssistantResponse with INVALID_MODEL_ID. Also filter out disabled/invalid
+ * models like fable.
+ */
+function isUnusableKiroCatalogModelId(modelId: string): boolean {
+  const lower = modelId.toLowerCase();
+  return lower === "auto" || lower.includes("fable");
+}
 
 function asRecord(value: unknown): RawRecord {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as RawRecord) : {};
@@ -76,15 +107,19 @@ export type KiroModel = {
   name: string;
   owned_by: string;
   capabilities?: {
-    thinking: boolean;
-    agentic: boolean;
+    thinking?: boolean;
+    agentic?: boolean;
+    effort_tiers?: string[];
   };
   contextLength?: number;
+  maxOutputTokens?: number;
+  supportsVision?: boolean;
   outputTokenLimit?: number;
   rateMultiplier?: number;
   upstreamModelId?: string;
   description?: string;
   promptCaching?: KiroPromptCaching;
+  supportedThinkingEfforts?: string[];
 };
 
 function toNonNegativeInteger(value: unknown): number | null {
@@ -133,7 +168,7 @@ export function parseKiroModels(data: unknown): KiroModel[] {
   for (const value of items) {
     const item = asRecord(value);
     const id = toNonEmptyString(item.modelId) || toNonEmptyString(item.id);
-    if (!id || seen.has(id)) continue;
+    if (!id || isUnusableKiroCatalogModelId(id) || seen.has(id)) continue;
     seen.add(id);
     const name = toNonEmptyString(item.modelName) || toNonEmptyString(item.name) || id;
     const promptCaching = parsePromptCaching(item.promptCaching);
@@ -144,43 +179,53 @@ export function parseKiroModels(data: unknown): KiroModel[] {
 }
 
 function formatDisplayName(modelName: unknown, modelId: string, rateMultiplier: unknown): string {
-  const base = toNonEmptyString(modelName) || modelId;
-  const rate = Number(rateMultiplier);
-  if (!Number.isFinite(rate) || Math.abs(rate - 1.0) < 1e-9 || rate <= 0) {
-    return `Kiro ${base}`;
-  }
-  return `Kiro ${base} (${rate.toFixed(1)}x credit)`;
+  const registeredName = getProviderModels("kiro").find((model) => model.id === modelId)?.name;
+  return formatKiroModelName(
+    toNonEmptyString(modelName) || modelId,
+    modelId,
+    rateMultiplier,
+    registeredName
+  );
 }
 
+export const KIRO_GPT_EFFORT_TIERS = ["none", "low", "medium", "high", "xhigh", "max"] as const;
+
 function buildVariants(upstream: string, displayName: string): KiroModel[] {
-  const display = displayName || `Kiro ${upstream}`;
+  const display = displayName || formatKiroModelName(upstream, upstream);
+  const isNativeReasoning = supportsKiroNativeReasoning(upstream);
+
+  const baseCapabilities: { thinking: boolean; agentic: boolean; effort_tiers?: string[] } = {
+    thinking: false,
+    agentic: false,
+  };
+  if (isNativeReasoning) {
+    baseCapabilities.effort_tiers = [...KIRO_GPT_EFFORT_TIERS];
+  }
+
   const variants: KiroModel[] = [
     {
       id: upstream,
       name: display,
       owned_by: "kiro",
-      capabilities: { thinking: false, agentic: false },
+      capabilities: baseCapabilities,
+      ...(isNativeReasoning ? { supportedThinkingEfforts: [...KIRO_GPT_EFFORT_TIERS] } : {}),
     },
   ];
-
-  if (supportsKiroAdaptiveThinking(upstream)) {
-    variants.push({
-      id: `${upstream}-thinking`,
-      name: `${display} (Thinking)`,
-      owned_by: "kiro",
-      capabilities: { thinking: true, agentic: false },
-    });
-  }
 
   return variants;
 }
 
 export function isObsoleteKiroModelAlias(modelId: unknown): boolean {
   if (typeof modelId !== "string") return false;
-  if (modelId === "auto-kiro" || modelId.endsWith("-agentic")) return true;
-  if (!modelId.endsWith("-thinking")) return false;
-  const upstream = modelId.slice(0, -"-thinking".length);
-  return !supportsKiroAdaptiveThinking(upstream);
+  if (
+    isUnusableKiroCatalogModelId(modelId) ||
+    modelId === "auto-kiro" ||
+    modelId.endsWith("-agentic") ||
+    modelId.endsWith("-thinking")
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function expandKiroModels(data: unknown): KiroModel[] {
@@ -196,7 +241,7 @@ function expandKiroModels(data: unknown): KiroModel[] {
   for (const value of items) {
     const item = asRecord(value);
     const upstreamId = toNonEmptyString(item.modelId) || toNonEmptyString(item.id);
-    if (!upstreamId) continue;
+    if (!upstreamId || isUnusableKiroCatalogModelId(upstreamId)) continue;
     const display = formatDisplayName(item.modelName || item.name, upstreamId, item.rateMultiplier);
     const tokenLimits = asRecord(item.tokenLimits);
     // Only the upstream number. Stamping a 200k default here would be persisted as the
@@ -208,15 +253,30 @@ function expandKiroModels(data: unknown): KiroModel[] {
     const maxOutputTokens = Number(tokenLimits.maxOutputTokens);
     const outputTokenLimit =
       Number.isFinite(maxOutputTokens) && maxOutputTokens > 0 ? maxOutputTokens : undefined;
+    const inputTypes = Array.isArray(item.supportedInputTypes) ? item.supportedInputTypes : [];
+    const supportsVision = inputTypes.some(
+      (type) => typeof type === "string" && type.toUpperCase() === "IMAGE"
+    );
     const rateMultiplier = Number(item.rateMultiplier);
     const promptCaching = parsePromptCaching(item.promptCaching);
+    const caps = parseKiroModelCapabilities(item);
+    if (caps) recordKiroModelCapabilities(upstreamId, caps);
 
     for (const variant of buildVariants(upstreamId, display)) {
       if (seen.has(variant.id)) continue;
       seen.add(variant.id);
+      const catalogEfforts = caps?.efforts;
       expanded.push({
         ...variant,
+        ...(catalogEfforts
+          ? {
+              supportedThinkingEfforts: [...catalogEfforts],
+              capabilities: { ...variant.capabilities, effort_tiers: [...catalogEfforts] },
+            }
+          : {}),
         ...(contextLength ? { contextLength } : {}),
+        ...(Number.isFinite(maxOutputTokens) && maxOutputTokens > 0 ? { maxOutputTokens } : {}),
+        ...(supportsVision ? { supportsVision: true } : {}),
         ...(outputTokenLimit ? { outputTokenLimit } : {}),
         rateMultiplier: Number.isFinite(rateMultiplier) ? rateMultiplier : 1.0,
         upstreamModelId: upstreamId,
@@ -242,15 +302,15 @@ export function resolveKiroRegion(providerSpecificData: unknown): string {
 }
 
 /**
- * Build the ordered list of `ListAvailableModels` base URLs to try: the
- * region-matched Amazon Q host first, then the us-east-1 home region as a
- * fallback (CodeWhisperer's canonical region).
+ * Build the ordered list of Kiro management base URLs to try: the
+ * region-matched host first, then the us-east-1 home region as a
+ * fallback.
  */
 export function buildKiroModelsEndpoints(region: string): string[] {
   const normalized = (toNonEmptyString(region) || "us-east-1").toLowerCase();
-  const urls: string[] = [`https://q.${normalized}.amazonaws.com/ListAvailableModels`];
+  const urls: string[] = [`https://management.${normalized}.kiro.dev`];
   if (normalized !== "us-east-1") {
-    urls.push("https://q.us-east-1.amazonaws.com/ListAvailableModels");
+    urls.push("https://management.us-east-1.kiro.dev");
   }
   return urls;
 }
@@ -258,14 +318,9 @@ export function buildKiroModelsEndpoints(region: string): string[] {
 export type FetchKiroModelsOptions = {
   /** Stored Kiro access token (Bearer). */
   accessToken: string | null | undefined;
-  /** Connection id: seeds the per-connection machineId and scopes the catalog cache. */
+  /** Connection id: scopes the catalog cache per connection. */
   connectionId?: string | null;
-  /**
-   * Identifies the egress (proxy) the catalog request leaves through. Kiro filters the
-   * catalog by egress region, so the cache keeps one list per egress: switching a proxy on
-   * or off must not serve the list fetched through the other one. Only hashed into the
-   * cache key, never logged.
-   */
+  /** Identifies the egress (proxy) the catalog request leaves through (hashed only). */
   egressKey?: string | null;
   /** Connection providerSpecificData (region, profileArn). */
   providerSpecificData?: unknown;
@@ -273,11 +328,7 @@ export type FetchKiroModelsOptions = {
   fetchImpl?: typeof fetch;
   /** Static catalog to fall back to when live discovery is unavailable. */
   fallbackModels?: Array<{ id: string; name?: string }>;
-  /**
-   * Read the catalog from Kiro even when a cached copy is still fresh (an explicit
-   * `?refresh=true` model sync). A plan change alters the catalog within the cache lifetime.
-   * The fresh result is cached as usual.
-   */
+  /** Bypass a fresh cached copy on explicit refresh. */
   forceRefresh?: boolean;
 };
 
@@ -288,7 +339,7 @@ function toFallbackResult(
   const models = (fallbackModels || [])
     .map((model) => {
       const id = toNonEmptyString(model.id);
-      if (!id) return null;
+      if (!id || isUnusableKiroCatalogModelId(id)) return null;
       return {
         id,
         name: toNonEmptyString(model.name) || id,
@@ -299,35 +350,70 @@ function toFallbackResult(
   return { models, source: "fallback", ...(failure ? { failure } : {}) };
 }
 
-function buildKiroCatalogHeaders(providerSpecificData: unknown, accessToken: string) {
-  const psd = asRecord(providerSpecificData);
-  const headers: Record<string, string> = {
-    ...buildKiroIdentityHeaders({ accessToken, providerSpecificData: psd }),
-    "x-amzn-kiro-agent-mode": "vibe",
-    "x-amzn-codewhisperer-optout": "true",
-    "amz-sdk-request": "attempt=1; max=1",
-    Accept: "application/json",
-  };
+/**
+ * Resolve the Kiro profile ARN by calling ListAvailableProfiles on the management endpoint.
+ * Builder ID accounts get AccessDenied on ListAvailableProfiles, falling back to DEFAULT_PROFILE_ARN.
+ */
+export async function resolveProfileArn(
+  accessToken: string,
+  apiRegion: string,
+  fetchImpl: typeof fetch = fetch,
+  signal?: AbortSignal
+): Promise<string> {
+  try {
+    const endpoint = `https://management.${apiRegion}.kiro.dev/`;
+    const resp = await fetchImpl(endpoint, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        ...KIRO_MANAGEMENT_BASE_HEADERS,
+        "X-Amz-Target": KIRO_MANAGEMENT_TARGET.listAvailableProfiles,
+      },
+      body: "{}",
+      ...(signal ? { signal } : {}),
+    });
+    if (resp && resp.ok) {
+      const data = (await resp.json()) as {
+        profiles?: { arn?: string; profileType?: string; status?: string }[];
+      };
+      const profiles = data.profiles ?? [];
+      const kiroProfile = profiles.find((p) => p.profileType === "KIRO" && p.status === "ACTIVE");
+      const arn = kiroProfile?.arn ?? profiles[0]?.arn ?? DEFAULT_PROFILE_ARN;
+      return arn;
+    }
+  } catch {
+    // Best-effort; fall through to DEFAULT_PROFILE_ARN
+  }
+  return DEFAULT_PROFILE_ARN;
+}
 
+function buildKiroManagementHeaders(
+  providerSpecificData: unknown,
+  accessToken: string,
+  target: string
+): Record<string, string> {
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${accessToken}`,
+    ...KIRO_MANAGEMENT_BASE_HEADERS,
+    "X-Amz-Target": target,
+  };
+  const psd = asRecord(providerSpecificData);
   if (psd.authMethod === "api_key") {
     headers.tokentype = "API_KEY";
   }
   if (isExternalIdpAuthMethod(psd.authMethod)) {
     headers[KIRO_EXTERNAL_IDP_TOKEN_TYPE_HEADER] = KIRO_EXTERNAL_IDP_TOKEN_TYPE_VALUE;
   }
-
   return headers;
 }
 
 function cacheKey(
   accessToken: string,
   providerSpecificData: unknown,
-  connectionId: unknown,
-  egressKey: unknown
+  connectionId?: unknown,
+  egressKey?: unknown
 ): string {
   const psd = asRecord(providerSpecificData);
-  // Connection first: connections of one IdC org share a profileArn but can egress through
-  // different proxies, and Kiro filters the catalog by egress region.
   const seed =
     toNonEmptyString(connectionId) ||
     toNonEmptyString(psd.profileArn) ||
@@ -339,76 +425,59 @@ function cacheKey(
   return opaqueTokenFingerprint(`kiro:${authMethod}:${seed}:${egress}`);
 }
 
-/** The models of one catalog page (`models`, or the older `availableModels`). */
-function catalogPageItems(data: RawRecord): unknown[] {
-  if (Array.isArray(data.models)) return data.models;
-  return Array.isArray(data.availableModels) ? data.availableModels : [];
-}
-
 /**
- * One discovery attempt, every page of it: either the live models, or the reason the
- * attempt produced none. The reason is a code or an HTTP status — never a message. A page
- * that fails fails the attempt, like the Kiro IDE (a partial list would silently drop models).
+ * One discovery attempt: either the live models, or the reason the attempt
+ * produced none. The reason is a code or an HTTP status — never a message.
  */
 async function tryFetchModels(
   fetchImpl: typeof fetch,
-  base: string,
-  profileArn: string | null,
+  baseEndpoint: string,
   accessToken: string,
-  headers: Record<string, string>
+  profileArn: string,
+  providerSpecificData: unknown
 ): Promise<{ models: KiroModel[]; failure?: DiscoveryFailure }> {
   const items: unknown[] = [];
   let nextToken: string | null = null;
   try {
     for (let page = 0; page < KIRO_CATALOG_MAX_PAGES; page++) {
-      const query = new URLSearchParams({ origin: "AI_EDITOR" });
-      if (profileArn) query.set("profileArn", profileArn);
-      if (nextToken) query.set("nextToken", nextToken);
-      const response = await fetchImpl(`${base}?${query.toString()}`, {
-        method: "GET",
-        headers: {
-          ...headers,
-          "amz-sdk-invocation-id": uuidv4(),
-          Authorization: `Bearer ${accessToken}`,
-        },
+      const url = nextToken
+        ? `${baseEndpoint}/?origin=${KIRO_CLI_ORIGIN}&profileArn=${encodeURIComponent(profileArn)}&nextToken=${encodeURIComponent(nextToken)}`
+        : `${baseEndpoint}/?origin=${KIRO_CLI_ORIGIN}&profileArn=${encodeURIComponent(profileArn)}`;
+      const payload = nextToken
+        ? { origin: KIRO_CLI_ORIGIN, profileArn, nextToken }
+        : { origin: KIRO_CLI_ORIGIN, profileArn };
+      const response = await fetchImpl(url, {
+        method: "POST",
+        headers: buildKiroManagementHeaders(
+          providerSpecificData,
+          accessToken,
+          KIRO_MANAGEMENT_TARGET.listAvailableModels
+        ),
+        body: JSON.stringify(payload),
       });
       if (!response.ok) return { models: [], failure: { status: response.status } };
       const data = asRecord(await response.json());
-      items.push(...catalogPageItems(data));
+      const pageItems = Array.isArray(data.models)
+        ? data.models
+        : Array.isArray(data.availableModels)
+          ? data.availableModels
+          : [];
+      items.push(...pageItems);
       nextToken = toNonEmptyString(data.nextToken);
       if (!nextToken) break;
     }
+    const models = expandKiroModels({ models: items });
+    if (models.length === 0) return { models: [], failure: { code: "EMPTY_CATALOG" } };
+    return { models };
   } catch {
     return { models: [], failure: {} };
   }
-  const models = expandKiroModels({ models: items });
-  if (models.length === 0) return { models: [], failure: { code: "EMPTY_CATALOG" } };
-  return { models };
-}
-
-/** The cached catalog for this key, unless it expired or the caller asked for a fresh read. */
-function freshCachedModels(key: string, forceRefresh: boolean | undefined): KiroModel[] | null {
-  if (forceRefresh) return null;
-  const cached = catalogCache.get(key);
-  return cached && cached.expiresAt > Date.now() ? cached.models : null;
 }
 
 /**
- * Discover the Kiro model catalog live via `ListAvailableModels`, falling back
- * to the static catalog when no token is available or every attempt fails.
- *
- * Attempt order (stops at the first success), as the Kiro IDE asks:
- *   1. `origin=AI_EDITOR&profileArn=...` on the region-matched endpoint. The profileArn is
- *      the stored one, else the Kiro IDE's fixed one (Builder ID, GitHub/Google), else one
- *      looked up for IdC / kiro-cli imports. With a current Kiro IDE version the origin-only
- *      call answers 400 "Invalid profileArn." for every login tested (live, 2026-11-16).
- *   2. `origin=AI_EDITOR` on each region-matched endpoint — no profileArn found, or the
- *      upstream rejected it.
- *
- * Kiro filters this list by egress region: from a region where Kiro does not serve Claude, the
- * profileArn call answers 200 with no Claude model, and Claude inference from there answers
- * INVALID_MODEL_ID. That short list is the real catalog for the connection, so a 200 with
- * models is never retried.
+ * Discover the Kiro model catalog live via `ListAvailableModels` on the management
+ * endpoint, matching opencode-kiro parity. Falls back to static catalog when offline
+ * or every attempt fails.
  */
 export async function fetchKiroAvailableModels(
   options: FetchKiroModelsOptions
@@ -420,6 +489,7 @@ export async function fetchKiroAvailableModels(
     providerSpecificData,
     fetchImpl = fetch,
     fallbackModels,
+    forceRefresh = false,
   } = options;
 
   const token = toNonEmptyString(accessToken);
@@ -428,36 +498,27 @@ export async function fetchKiroAvailableModels(
   }
 
   const key = cacheKey(token, providerSpecificData, connectionId, egressKey);
-  const cachedModels = freshCachedModels(key, options.forceRefresh);
-  if (cachedModels) {
-    return { models: cachedModels, source: "api" };
+  const cached = forceRefresh ? undefined : catalogCache.get(key);
+  if (cached && cached.expiresAt > Date.now()) {
+    return { models: cached.models, source: "api" };
   }
 
-  const psd = asRecord(providerSpecificData);
-  // A stored profileArn wins (the Kiro IDE also prefers a social login's own). Builder ID and
-  // GitHub/Google logins without one use the IDE's fixed Kiro profile.
-  let profileArn = toNonEmptyString(psd.profileArn) ?? fixedKiroProfileArn(psd);
-  // kiro-cli imports and some IdC logins store no profileArn, and the origin-only call answers
-  // IdC accounts 400 "Invalid profileArn." with a current Kiro IDE version. Look it up the way
-  // the usage fetcher does. API keys have none; unknown legacy methods keep the previous
-  // origin-only behavior. Not persisted: the catalog cache spares the repeat lookups.
-  if (!profileArn && KIRO_PROFILE_LOOKUP_AUTH_METHODS.has(String(psd.authMethod))) {
-    profileArn = toNonEmptyString(
-      await discoverKiroProfileArnAcrossRegions(token, toNonEmptyString(psd.region), fetchImpl)
-    );
-  }
-  const region = resolveKiroRegion(profileArn ? { ...psd, profileArn } : psd);
+  const region = resolveKiroRegion(providerSpecificData);
   const endpoints = buildKiroModelsEndpoints(region);
-  const headers = buildKiroCatalogHeaders(providerSpecificData, token);
+  const psd = asRecord(providerSpecificData);
+  let profileArn = toNonEmptyString(psd.profileArn);
+
+  if (!profileArn && psd.authMethod !== "api_key") {
+    profileArn = await resolveProfileArn(token, region, fetchImpl);
+  } else if (!profileArn) {
+    profileArn = DEFAULT_PROFILE_ARN;
+  }
+
   // The first attempt that produced no model explains the fallback.
   let failure: DiscoveryFailure | undefined;
 
-  const attempts: Array<{ base: string; profileArn: string | null }> = [
-    ...(profileArn ? [{ base: endpoints[0], profileArn }] : []),
-    ...endpoints.map((base) => ({ base, profileArn: null })),
-  ];
-  for (const { base, profileArn: arn } of attempts) {
-    const attempt = await tryFetchModels(fetchImpl, base, arn, token, headers);
+  for (const base of endpoints) {
+    const attempt = await tryFetchModels(fetchImpl, base, token, profileArn, providerSpecificData);
     if (attempt.models.length > 0) {
       catalogCache.set(key, { expiresAt: Date.now() + CACHE_TTL_MS, models: attempt.models });
       return { models: attempt.models, source: "api" };

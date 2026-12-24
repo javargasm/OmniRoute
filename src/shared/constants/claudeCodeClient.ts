@@ -198,11 +198,12 @@ export function resetClaudeCodeClientVersionCache(): void {
  * the version above: it is captured alongside the version, so bumping only the
  * version advertises a `version.revision` pair no real binary emits.
  */
+export function getExplicitClaudeCodeBuildRevisionOverride(): string | null {
+  return getSafeEnvValue(CLAUDE_BUILD_REVISION_OVERRIDE_ENV, SAFE_HEADER_TOKEN_PATTERN);
+}
+
 export function getClaudeCodeClientBuildRevision(): string {
-  return (
-    getSafeEnvValue(CLAUDE_BUILD_REVISION_OVERRIDE_ENV, SAFE_HEADER_TOKEN_PATTERN) ||
-    CLAUDE_CODE_CLIENT_BUILD_REVISION
-  );
+  return getExplicitClaudeCodeBuildRevisionOverride() || CLAUDE_CODE_CLIENT_BUILD_REVISION;
 }
 
 export function getClaudeCodeClientBillingVersion(): string {

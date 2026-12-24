@@ -121,7 +121,12 @@ export class ClaudeUsageLimitGuard {
   ): Promise<boolean> {
     if (this.key === null) return false;
     // Every Claude OAuth response carries the plan-window utilization: feed the quota views.
-    observeClaudeUsageHeaders(input.credentials?.accessToken, response.headers);
+    observeClaudeUsageHeaders(
+      input.credentials?.accessToken,
+      response.headers,
+      Date.now(),
+      input.credentials?.connectionId
+    );
     const key = this.key;
     const credentials = input.credentials;
     // The operator policy's verdict: onSettled reports a claim's outcome, release frees a

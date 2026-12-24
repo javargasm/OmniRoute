@@ -172,7 +172,11 @@ import { raceClientAbort, throwIfClientAborted } from "../utils/clientAbort.ts";
 import { createRequestLogger } from "../utils/requestLogger.ts";
 import { createPreparedRequestLogger } from "../utils/providerRequestLogging.ts";
 import { summarizeToolSources } from "../utils/toolSources.ts";
-import { applyClaudeEffortVariant } from "./chatCore/claudeEffortVariant.ts";
+import {
+  applyClaudeEffortVariant,
+  applyResolvedClaudeThinkingEffort,
+  resolveClaudeEffortVariantBase,
+} from "./chatCore/claudeEffortVariant.ts";
 import { applyKimiCodingEffortVariant } from "./chatCore/kimiCodingEffortVariant.ts";
 import {
   getStripTypesForProviderModel,
@@ -182,7 +186,6 @@ import { echoModelInObject } from "../services/responseModelEcho.ts";
 import { getUnsupportedParams, REGISTRY } from "../config/providerRegistry.ts";
 
 import { checkToolCallingRequiredButUnsupported } from "./chatCore/toolCallingRequiredCheck.ts";
-import { buildExecutorClientHeaders } from "./chatCore/executorClientHeaders.ts";
 import { executeProviderRequest as executeProviderRequestLeaf } from "./chatCore/executeProviderRequest.ts";
 import { runNonStreamingResponse } from "./chatCore/nonStreamingResponse.ts";
 import {
@@ -235,7 +238,8 @@ import { recordKeyHealthStatus as recordKeyHealthStatusFor } from "./chatCore/ke
 import { getSkillsModelIdForFormat } from "./chatCore/skillsFormat.ts";
 import { isSemaphoreCapacityError, getSafeErrorMetadata } from "./chatCore/streamErrorResult.ts";
 import { buildCacheUsageLogMeta } from "./chatCore/cacheUsageMeta.ts";
-
+import { buildExecutorClientHeaders } from "./chatCore/executorClientHeaders.ts";
+import { resolveKiroSessionKey } from "../utils/kiroSessionKey.ts";
 import { resolveExecutionCredentials as resolveExecutionCredentialsFor } from "./chatCore/executionCredentials.ts";
 import { createExecutorResolver } from "./chatCore/executorProxy.ts";
 import { resolveChatExecutor } from "./chatCore/searchProviderRejection.ts";
@@ -1098,7 +1102,11 @@ async function handleChatCoreInner({
   // original behavior) for the claude/Claude-Code-compatible lane; for any other provider it
   // additionally requires isKnownClaudeEffortBaseModel(baseModel) to verify the base id is a
   // real, effort-capable Claude model before stripping (vertex-claude-catalog-dispatch fix).
+  let effectiveResolvedThinkingEffort = resolvedThinkingEffort;
   {
+    const strippedClaudeVariant = !effectiveResolvedThinkingEffort
+      ? resolveClaudeEffortVariantBase(provider, effectiveModel)
+      : null;
     const effortVariant = applyClaudeEffortVariant({
       provider,
       effectiveModel,
@@ -1106,6 +1114,9 @@ async function handleChatCoreInner({
       sourceFormat,
     });
     effectiveModel = effortVariant.effectiveModel;
+    if (strippedClaudeVariant?.effort && effectiveModel === strippedClaudeVariant.baseModel) {
+      effectiveResolvedThinkingEffort = strippedClaudeVariant.effort;
+    }
     if (effortVariant.log) {
       log?.info?.("PARAMS", effortVariant.log);
     }
@@ -1561,6 +1572,21 @@ async function handleChatCoreInner({
       ) as Record<string, unknown>),
       _omnirouteReasoningRule: reasoningRuleDirective,
     };
+  }
+
+  if (provider === "kiro" && resolvedThinkingEffort &&
+      body.reasoning_effort === undefined && body.reasoning === undefined &&
+      body.output_config === undefined && !reasoningRuleDirective) {
+    body = { ...body, reasoning_effort: resolvedThinkingEffort };
+  } else if (effectiveResolvedThinkingEffort) {
+    body = applyResolvedClaudeThinkingEffort({
+      provider,
+      effectiveModel,
+      body,
+      sourceFormat,
+      resolvedThinkingEffort: effectiveResolvedThinkingEffort,
+      hasReasoningRule: Boolean(reasoningRuleDirective),
+    });
   }
 
   // Preserve original body for cache signature — the body variable is mutated
@@ -3064,6 +3090,9 @@ async function handleChatCoreInner({
             reasoningReplayHistory = messages;
           },
           ...(preCompressionBody ? { preCompressionBody } : {}),
+          ...(targetFormat === FORMATS.KIRO
+            ? { sessionKey: resolveKiroSessionKey(getExecutorClientHeaders(), body) ?? null }
+            : {}),
         }
       );
     }
@@ -3350,6 +3379,7 @@ async function handleChatCoreInner({
     clientResponseFormat,
     connectionId,
     contextEditingEnabled,
+    conversationId,
     correlationId,
     credentials,
     dedupEnabled,
@@ -4128,6 +4158,7 @@ async function handleChatCoreInner({
       buildUpstreamHeadersForExecute,
       resolveEffectiveServiceTier,
       clientResponseFormat,
+      conversationId,
       correlationId,
       extendedContext,
       executeProviderRequest,

@@ -59,6 +59,7 @@ test("a malformed override is ignored rather than put on the wire", async () => 
 test("captured pin constants stay fixed so snapshot readers can detect drift", () => {
   assert.equal(CLAUDE_CODE_CLIENT_VERSION, "2.1.347");
   assert.equal(CLAUDE_CODE_CLIENT_BUILD_REVISION, "fc7");
+
   assert.equal(
     CLAUDE_CODE_CLIENT_BILLING_VERSION,
     `${CLAUDE_CODE_CLIENT_VERSION}.${CLAUDE_CODE_CLIENT_BUILD_REVISION}`

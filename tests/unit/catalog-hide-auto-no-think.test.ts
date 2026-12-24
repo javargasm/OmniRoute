@@ -39,10 +39,10 @@ test.after(() => {
   }
 });
 
-test("hideAutoCombos and hideNoThinkVariants default to false", async () => {
+test("hideAutoCombos defaults to false and hideNoThinkVariants defaults to true", async () => {
   const defaults = await settingsDb.getSettings();
   assert.equal(defaults.hideAutoCombos, false, "hideAutoCombos default must be false");
-  assert.equal(defaults.hideNoThinkVariants, false, "hideNoThinkVariants default must be false");
+  assert.equal(defaults.hideNoThinkVariants, true, "hideNoThinkVariants default must be true");
 });
 
 test("hideAutoCombos=true removes auto/* ids from /v1/models", async () => {
@@ -84,9 +84,7 @@ test("hideAutoCombos=true removes auto/* ids from /v1/models", async () => {
   );
 });
 
-test("hideNoThinkVariants=true removes no-think/* ids from /v1/models", async () => {
-  // Add a claude provider connection so the catalog has no-think/* variants
-  // (no-thinking variants are generated for Claude-family models that support thinking)
+test("no-think/* ids are never listed in /v1/models regardless of hideNoThinkVariants", async () => {
   await providersDb.createProviderConnection({
     provider: "claude",
     authType: "apikey",
@@ -97,44 +95,20 @@ test("hideNoThinkVariants=true removes no-think/* ids from /v1/models", async ()
 
   const isNoThinkId = (m: { id: string }) => m.id.startsWith("no-think/");
 
-  await settingsDb.updateSettings({ hideAutoCombos: false, hideNoThinkVariants: false });
-  const off = await fetchCatalog();
-  const noThinkWhenOff = off.filter(isNoThinkId).map((m) => m.id);
-  // If no no-think/* ids are present in the baseline catalog, the filter is
-  // trivially correct — just verify the toggle doesn't break anything.
-  if (noThinkWhenOff.length === 0) {
-    // No no-think/* ids to filter — verify the toggle doesn't remove other models
-    await settingsDb.updateSettings({ hideAutoCombos: false, hideNoThinkVariants: true });
-    const on = await fetchCatalog();
-    const hasProviderModel = on.some(
+  for (const hideNoThinkVariants of [false, true]) {
+    await settingsDb.updateSettings({ hideAutoCombos: false, hideNoThinkVariants });
+    const listed = await fetchCatalog();
+    const leaked = listed.filter(isNoThinkId).map((m) => m.id);
+    assert.deepEqual(
+      leaked,
+      [],
+      `no-think/* ids leaked when hideNoThinkVariants=${hideNoThinkVariants}: ${leaked.join(", ")}`
+    );
+    const hasProviderModel = listed.some(
       (m) => m.id.startsWith("claude/") || m.id.startsWith("anthropic/")
     );
-    assert.equal(
-      hasProviderModel,
-      true,
-      "original provider models must remain when hideNoThinkVariants=true"
-    );
-    return;
+    assert.equal(hasProviderModel, true, "original provider models must remain in /v1/models");
   }
-
-  await settingsDb.updateSettings({ hideAutoCombos: false, hideNoThinkVariants: true });
-  const on = await fetchCatalog();
-  const leaked = on.filter(isNoThinkId).map((m) => m.id);
-  assert.deepEqual(
-    leaked,
-    [],
-    `no-think/* ids leaked when hideNoThinkVariants=true: ${leaked.join(", ")}`
-  );
-
-  // Original provider models must still be present
-  const hasProviderModel = on.some(
-    (m) => m.id.startsWith("claude/") || m.id.startsWith("anthropic/")
-  );
-  assert.equal(
-    hasProviderModel,
-    true,
-    "original provider models must remain when hideNoThinkVariants=true"
-  );
 });
 
 test("both toggles on: neither auto nor no-think/* appear; original models present", async () => {

@@ -27,6 +27,11 @@ import {
   getRegistryModelThinkingEfforts,
   getRegistryThinkingEfforts,
 } from "@omniroute/open-sse/config/providerRegistry.ts";
+import {
+  supportsClaudeMaxEffort,
+  supportsXHighEffort,
+} from "@omniroute/open-sse/config/providerModels.ts";
+import { isKnownClaudeEffortBaseModel } from "@omniroute/open-sse/utils/claudeEffortVariants.ts";
 
 interface SyncedCapabilityFlags {
   id?: string;
@@ -75,6 +80,19 @@ function effectiveEffortTiers(sm: SyncedCapabilityFlags, ownedBy: string): strin
   }
   if (learned) return [...learned];
   if (synced) return synced;
+  if (
+    (ownedBy === "claude" || ownedBy === "cc" || ownedBy === "anthropic") &&
+    sm.id &&
+    isKnownClaudeEffortBaseModel(sm.id)
+  ) {
+    return [
+      "low",
+      "medium",
+      "high",
+      ...(supportsXHighEffort(ownedBy, sm.id) ? ["xhigh"] : []),
+      ...(supportsClaudeMaxEffort(sm.id) ? ["max"] : []),
+    ];
+  }
   if (!sm.supportsThinking || !sm.id) return undefined;
   const registryEfforts = getRegistryThinkingEfforts(ownedBy, sm.id);
   return registryEfforts && registryEfforts.length > 0 ? [...registryEfforts] : undefined;

@@ -252,7 +252,7 @@ import { shouldIsolateProbeFailures } from "@/shared/utils/probeOrigin";
 import { getCircuitBreaker, isLocalStreamLifecycleError } from "../../shared/utils/circuitBreaker";
 import { maybeMarkChatAccountExhaustedFrom429 } from "../services/chatQuotaExhaustion";
 import { recordClaudeScopeHeaders } from "@omniroute/open-sse/services/claudeScopeHeaders.ts";
-import { markQuotaHealthy } from "../../domain/quotaCache";
+import { hasRecentClaudeHeaderExhaustion, markQuotaHealthy } from "../../domain/quotaCache";
 import { armCodexQuotaRecovery } from "../services/codexQuotaRecoveryRecheck";
 import {
   lookupSessionAffinityConnectionId,
@@ -337,6 +337,11 @@ import {
   resolveScopedConnectionRestrictions,
 } from "../services/connectionRestrictions.ts";
 import { resolveAntigravityClientEffortRoute } from "../services/antigravityClientEffortRouting.ts";
+import {
+  isClaudeQuotaExhaustionFailure,
+  rebindClaudeSeatPinOnQuotaExhausted,
+  resolveClaudeSeatPin,
+} from "../services/claudeSeatPin.ts";
 
 registerCodexQuotaFetcher();
 registerQuotaTrackersBatch();
@@ -1832,16 +1837,21 @@ function settleLockoutsAfterSuccess(
   provider: string,
   connectionId: string,
   model: string | null | undefined,
-  headers: Parameters<typeof trustedInternalTestMark>[0] | undefined
+  headers: Parameters<typeof trustedInternalTestMark>[0] | undefined,
+  proxyStartTime?: number
 ): void {
+  const skipHealthy =
+    resolveProviderId(provider) === "claude" &&
+    typeof proxyStartTime === "number" &&
+    hasRecentClaudeHeaderExhaustion(connectionId, proxyStartTime);
   if (!isFeatureFlagEnabled(UPSTREAM_RESET_LOCKOUT_GUARD_FLAG)) {
     clearModelLock(provider, connectionId, model);
-    markQuotaHealthy(connectionId);
+    if (!skipHealthy) markQuotaHealthy(connectionId);
     return;
   }
   if (trustedInternalTestMark(headers) !== null) return;
   clearModelLockExemptingUpstreamResets(provider, connectionId, model);
-  markQuotaHealthy(connectionId);
+  if (!skipHealthy) markQuotaHealthy(connectionId);
 }
 
 function astraCallerOptions(
@@ -2161,7 +2171,30 @@ async function handleSingleModelChat(
     apiKeyInfo?.allowedQuotas,
     antigravityEffort?.connectionIds
   );
-  const effectiveAllowedConnections = restrictions.allowedConnections;
+  const baseAllowedConnections = restrictions.allowedConnections;
+  let effectiveAllowedConnections = baseAllowedConnections;
+  let claudeSeatPinned = false;
+
+  // Claude seat pinning: narrow the pool to this key's seat so transient errors stay on
+  // one seat, while rebinding to a healthy sibling when the seat exhausts its quota.
+  if (
+    !hasForcedConnection &&
+    !runtimeOptions.managedLease &&
+    !forceLiveComboTest &&
+    !runtimeOptions.automatedProbe
+  ) {
+    const seat = await resolveClaudeSeatPin({
+      provider,
+      ownerKey: apiKeyInfo?.id ?? null,
+      allowedConnectionIds: baseAllowedConnections,
+      requestedModel: model,
+    });
+    if (seat) {
+      effectiveAllowedConnections = [seat];
+      claudeSeatPinned = true;
+      restrictions.sources = [...restrictions.sources, "claude_seat_pin"];
+    }
+  }
 
   const bypassReason = forceLiveComboTest
     ? "combo live test"
@@ -2895,6 +2928,7 @@ async function handleSingleModelChat(
             previousResponseResumed: runtimeOptions.previousResponseResumed,
             fallbackAttempts: runtimeOptions.fallbackAttempts,
             requestUpstreamStartTimeoutMs: preferredDeadline.timeoutMs,
+            forceLiveComboTest,
             beforeUpstreamAttempt:
               museOwner && muse.museBeforeUpstreamAttempt(museOwner, credentials),
             forcedConnectionId: hasForcedConnection ? forcedConnectionId : null, // #14116
@@ -2991,7 +3025,13 @@ async function handleSingleModelChat(
       const servedConnectionId = refreshedCredentials?.connectionId || credentials.connectionId;
       if (result.success) {
         if (isCodexResponseCurrent(result.response, true)) {
-          settleLockoutsAfterSuccess(provider, servedConnectionId, model, request?.headers);
+          settleLockoutsAfterSuccess(
+            provider,
+            servedConnectionId,
+            model,
+            request?.headers,
+            proxyStartTime
+          );
           // The account just served the model it previously rejected: drop the exact-model
           // rejection (in memory and persisted, so a restart does not re-materialize it) for
           // what was actually dispatched — a bare request may have resolved to the connection
@@ -3669,6 +3709,22 @@ async function handleSingleModelChat(
       // already apply.
       // "none" keeps the revoked account's 401 as this request's answer (falls through below).
       if (shouldFallback && !noInRequestFallback && revokedFailoverBlock !== "none") {
+        if (
+          claudeSeatPinned &&
+          isClaudeQuotaExhaustionFailure(provider, result.status, errorStr, failureKind)
+        ) {
+          const nextSeat = await rebindClaudeSeatPinOnQuotaExhausted({
+            provider,
+            ownerKey: apiKeyInfo?.id ?? null,
+            failedConnectionId: credentials.connectionId,
+            allowedConnectionIds: baseAllowedConnections,
+            excludedConnectionIds: new Set([...excludedConnectionIds, credentials.connectionId]),
+            requestedModel: model,
+          });
+          if (nextSeat) {
+            effectiveAllowedConnections = [nextSeat];
+          }
+        }
         if (Number.isFinite(cooldownMs) && cooldownMs > 0) {
           lastCooldownMs = cooldownMs;
           requestRetryLastCooldownMs = cooldownMs;

@@ -12,7 +12,9 @@ const thinkingAlias = `${modelId}-thinking`;
 
 test.after(() => resetDbInstance());
 
-test("Kiro adds the Sonnet 5.5 Thinking alias only when the account exposes the base model", async () => {
+// The fork lists only the base model: `-thinking` aliases are obsolete (isObsoleteKiroModelAlias)
+// and the effort selector drives reasoning instead.
+test("Kiro lists Sonnet 5.5 without a Thinking alias only when the account exposes it", async () => {
   const entitled = await fetchKiroAvailableModels({
     accessToken: "catalog-with-sonnet55",
     fetchImpl: async () => Response.json({ models: [{ modelId, modelName: "Claude Sonnet 5.5" }] }),
@@ -25,10 +27,7 @@ test("Kiro adds the Sonnet 5.5 Thinking alias only when the account exposes the 
   assert.equal(entitled.source, "api");
   assert.deepEqual(
     entitled.models.map((model) => [model.id, model.upstreamModelId, model.capabilities?.thinking]),
-    [
-      [modelId, modelId, false],
-      [thinkingAlias, modelId, true],
-    ]
+    [[modelId, modelId, false]]
   );
   assert.equal(restricted.source, "api");
   assert.ok(restricted.models.every((model) => model.upstreamModelId !== modelId));
@@ -60,9 +59,9 @@ for (const stream of [true, false]) {
     assert.equal(request.userInputMessageContext.tools[0].toolSpecification.name, "get_weather");
     assert.deepEqual(payload.additionalModelRequestFields, {
       output_config: { effort: "high" },
-      thinking: { type: "adaptive", display: "summarized" },
       max_tokens: 2048,
     });
+    assert.match(request.content, /^<thinking_mode>enabled<\/thinking_mode>/);
   });
 }
 
@@ -79,8 +78,5 @@ test("Kiro preserves Sonnet 5.5 max effort from the Responses API", () => {
 
   assert.equal(payload.conversationState.currentMessage.userInputMessage.modelId, modelId);
   assert.deepEqual(payload.additionalModelRequestFields?.output_config, { effort: "max" });
-  assert.deepEqual(payload.additionalModelRequestFields?.thinking, {
-    type: "adaptive",
-    display: "summarized",
-  });
+  assert.equal(payload.additionalModelRequestFields?.thinking, undefined);
 });

@@ -1263,16 +1263,19 @@ export function createSSEStream(options: StreamOptions = {}) {
     providerPayloadCollector.push(payload);
   };
   // Accounting uses native receipt evidence rather than a client projection.
-  const getAccountingUsage = (): UsageLike | null =>
-    resolveStreamAccountingUsage({
+  const getAccountingUsage = (): UsageLike | null => {
+    const contentLength = observedContentLength();
+    const native = nativeContent.hasObserved();
+    return resolveStreamAccountingUsage({
       usage: state?.usage ?? usage,
-      native: nativeContent.hasObserved(),
-      nativeUsage: nativeClaudeUsage.getUsage(observedContentLength()),
+      native,
+      nativeUsage: native ? nativeClaudeUsage.getUsage(contentLength) : null,
       body,
-      contentLength: observedContentLength(),
+      contentLength,
       format:
         mode === STREAM_MODE.PASSTHROUGH ? clientResponseFormat || FORMATS.OPENAI : targetFormat,
     });
+  };
   const getClientUsage = () =>
     projectStreamingClientUsage(getAccountingUsage(), targetFormat, sourceFormat);
   // One usage basis per stream, so per-chunk usage does not redo the body work (#20086).
@@ -3181,6 +3184,9 @@ export function createSSEStream(options: StreamOptions = {}) {
               forward(controller, encoder.encode(clientOutput));
             }
             if (failurePayload) {
+              if (failurePayload.code === "content_filter" && shouldEmitDoneTerminator) {
+                forward(controller, encoder.encode("data: [DONE]\n\n"));
+              }
               abortStreamFailure(
                 controller,
                 failurePayload,

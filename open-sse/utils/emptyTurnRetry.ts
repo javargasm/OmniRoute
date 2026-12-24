@@ -810,7 +810,44 @@ function appendText(state: Record<string, unknown>, key: string, text: string): 
   state[key] = String(state[key]) + text;
 }
 
-function accumulateRawChunk(parsed: Record<string, unknown>, probe: ProbeAccum): void {
+function accumulateResponsesRawEvent(parsed: Record<string, unknown>, probe: ProbeAccum): void {
+  const type = parsed.type;
+  if (typeof type !== "string" || !type.startsWith("response.")) return;
+  if (type === "response.output_text.delta" && typeof parsed.delta === "string" && parsed.delta) {
+    appendText(probe.state, "accumulatedContent", parsed.delta);
+    return;
+  }
+  if (
+    (type === "response.reasoning_text.delta" ||
+      type === "response.reasoning_summary_text.delta") &&
+    typeof parsed.delta === "string" &&
+    parsed.delta
+  ) {
+    appendText(probe.state, "accumulatedReasoning", parsed.delta);
+    return;
+  }
+  if (
+    type === "response.function_call_arguments.delta" &&
+    typeof parsed.delta === "string" &&
+    parsed.delta
+  ) {
+    probe.toolCallsPresent = true;
+    return;
+  }
+  if (type === "response.output_item.added" && asRecord(parsed.item)?.type === "function_call") {
+    probe.toolCallsPresent = true;
+  }
+}
+
+function accumulateRawChunk(
+  parsed: Record<string, unknown>,
+  probe: ProbeAccum,
+  passthroughResponses = false
+): void {
+  if (passthroughResponses) {
+    accumulateResponsesRawEvent(parsed, probe);
+    return;
+  }
   const rawDelta = choiceDelta(parsed);
   const content = rawDelta?.content;
   if (typeof content === "string" && content) {
@@ -894,11 +931,15 @@ function replayParseLine(
   const parsedLine = parseSSELine(trimmed);
   if (!parsedLine || (parsedLine as Record<string, unknown>).done) return;
   const parsed = parsedLine as Record<string, unknown>;
-  // Same-format replay returns the chunk unchanged, and the hub accumulation
-  // below reads its delta; accumulating the raw delta too would double every
-  // content fragment (`Could not Could not execute...`) and hide a split
-  // banner from the classifier.
-  if (sourceFormat !== targetFormat) accumulateRawChunk(parsed, probe);
+  // Same-format OpenAI chat replay returns the chunk unchanged, and the hub accumulation
+  // below reads its delta; accumulating the raw delta too would double every content
+  // fragment (`Could not Could not execute...`) and hide a split banner. Responses-to-
+  // Responses passthrough has no OpenAI choices[].delta, so it reads raw Responses events.
+  const passthroughResponses =
+    targetFormat === FORMATS.OPENAI_RESPONSES && sourceFormat === FORMATS.OPENAI_RESPONSES;
+  if (passthroughResponses || sourceFormat !== targetFormat) {
+    accumulateRawChunk(parsed, probe, passthroughResponses);
+  }
   let translated: unknown;
   try {
     translated = translateResponse(
@@ -1006,7 +1047,11 @@ function replayParseLineQuiet(
   const parsedLine = parseSSELineQuiet(trimmed);
   if (!parsedLine || (parsedLine as Record<string, unknown>).done) return;
   const parsed = parsedLine as Record<string, unknown>;
-  if (sourceFormat !== targetFormat) accumulateRawChunk(parsed, probe);
+  const passthroughResponses =
+    targetFormat === FORMATS.OPENAI_RESPONSES && sourceFormat === FORMATS.OPENAI_RESPONSES;
+  if (passthroughResponses || sourceFormat !== targetFormat) {
+    accumulateRawChunk(parsed, probe, passthroughResponses);
+  }
   let translated: unknown;
   try {
     translated = translateResponse(

@@ -186,10 +186,10 @@ export async function startTproxyCapture(
         deps.createUpstreamSocket(deps.connectMarked(ip, port, mark))
       );
       engine = createTlsCaptureServer(options.decrypt.certStore, { forward });
+      uninstallCa = options.decrypt.uninstallCa;
       if (options.decrypt.installCa) {
         await options.decrypt.installCa(await options.decrypt.certStore.getCaCertPem());
       }
-      uninstallCa = options.decrypt.uninstallCa;
     }
 
     const terminate = engine

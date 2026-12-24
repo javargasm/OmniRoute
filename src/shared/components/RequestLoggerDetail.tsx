@@ -18,6 +18,10 @@ import {
   stableAccountSuffix,
 } from "@/shared/utils/formatting";
 import { formatErrorForDisplay, formatReasoningStat } from "@/shared/utils/formatting";
+import {
+  getKiroWireReasoningEffort,
+  getNormalizedReasoningEffort,
+} from "@/shared/utils/kiroReasoningEffort";
 import { useTimestampTitles } from "@/shared/hooks/useTimestampTitles";
 import { JsonTreeExpandControls } from "@/shared/components/JsonTreeExpandControls";
 import { CallContentProvenanceBadges } from "@/shared/components/CallContentProvenanceBadges";
@@ -565,24 +569,86 @@ export function RequestLoggerDetailPanel({
   };
 
   const pipelinePayloads = detail?.pipelinePayloads || null;
-  const payloadSections = pipelinePayloads
+  const asRecord = (value: unknown): Record<string, unknown> | null =>
+    value && typeof value === "object" && !Array.isArray(value)
+      ? (value as Record<string, unknown>)
+      : null;
+  const loggedProvider = detail?.provider ?? log.provider;
+  const isKiro = typeof loggedProvider === "string" && loggedProvider.toLowerCase() === "kiro";
+  const requestBody = asRecord(detail?.requestBody);
+  const providerRequest = asRecord(pipelinePayloads?.providerRequest);
+  const providerRequestBody = asRecord(providerRequest?.body);
+  const isKiroWireRequest = (payload: Record<string, unknown> | null) =>
+    Boolean(asRecord(payload?.conversationState));
+  const kiroWireRequest = isKiro
+    ? isKiroWireRequest(providerRequestBody)
+      ? providerRequestBody
+      : isKiroWireRequest(providerRequest)
+        ? providerRequest
+        : null
+    : null;
+  const kiroReasoningEffort =
+    getKiroWireReasoningEffort(kiroWireRequest) ??
+    getNormalizedReasoningEffort(kiroWireRequest) ??
+    (isKiro
+      ? (getKiroWireReasoningEffort(requestBody) ?? getNormalizedReasoningEffort(requestBody))
+      : null);
+  const providerRequestTitle = kiroWireRequest
+    ? [
+        `Kiro ${t("payload.providerRequest")}`,
+        kiroReasoningEffort ? t("reasoning", { value: kiroReasoningEffort }) : null,
+      ]
+        .filter(Boolean)
+        .join(" · ")
+    : t("payload.providerRequest");
+  const requestBodyOmitted = isBodySizeLimitOmission(detail?.requestBody);
+  const responseBodyOmitted = isBodySizeLimitOmission(detail?.responseBody);
+  const requestJson = detail?.requestBody ? toPrettyJson(detail.requestBody) : null;
+  const responseJson = detail?.responseBody ? toPrettyJson(detail.responseBody) : null;
+  const pipelineSections = pipelinePayloads
     ? buildPipelinePayloadSections(
         [
           ["clientRawRequest", t("payload.clientRawRequest")],
           ["clientRequest", t("payload.clientRequest")],
           ["openaiRequest", t("payload.openaiRequest")],
-          ["providerRequest", t("payload.providerRequest")],
+          ["providerRequest", providerRequestTitle],
           ["providerResponse", t("payload.providerResponse")],
           ["clientResponse", t("payload.clientResponse")],
           ["error", t("payload.pipelineError")],
         ],
-        pipelinePayloads
+        {
+          ...pipelinePayloads,
+          providerRequest: kiroWireRequest ?? pipelinePayloads.providerRequest,
+        }
       )
     : [];
-  const requestBodyOmitted = isBodySizeLimitOmission(detail?.requestBody);
-  const responseBodyOmitted = isBodySizeLimitOmission(detail?.responseBody);
-  const requestJson = detail?.requestBody ? toPrettyJson(detail.requestBody) : null;
-  const responseJson = detail?.responseBody ? toPrettyJson(detail.responseBody) : null;
+  const kiroLegacyRequestJson = isKiro && !kiroWireRequest ? requestJson : null;
+  const payloadSections = kiroLegacyRequestJson
+    ? [
+        ...(pipelineSections.length === 0 && responseJson
+          ? [
+              {
+                key: "responsePayloadLegacy",
+                title: t("responsePayloadLegacy"),
+                json: responseJson,
+                notice: responseBodyOmitted,
+              },
+            ]
+          : []),
+        ...pipelineSections,
+        {
+          key: "kiroRequestPayloadLegacy",
+          title: [
+            `Kiro ${t("requestPayloadLegacy")}`,
+            kiroReasoningEffort ? t("reasoning", { value: kiroReasoningEffort }) : null,
+          ]
+            .filter(Boolean)
+            .join(" · "),
+          json: kiroLegacyRequestJson,
+          notice: requestBodyOmitted,
+        },
+      ]
+    : pipelineSections;
   const streamChunks = (() => {
     if (!debugEnabled || !detail?.pipelinePayloads?.streamChunks) return null;
     let chunks: StreamChunks = detail.pipelinePayloads.streamChunks;
@@ -830,7 +896,20 @@ export function RequestLoggerDetailPanel({
                 {t("model")}
               </div>
               <div className="text-sm font-medium text-primary font-mono">{log.model}</div>
+              {log.effective_reasoning_effort && (
+                <div className="text-xs text-text-muted">
+                  {t("effectiveReasoningEffort")}: {log.effective_reasoning_effort}
+                </div>
+              )}
             </div>
+            {isKiro && kiroReasoningEffort && (
+              <div className="min-w-[120px] flex-1" data-testid="kiro-reasoning-effort">
+                <div className="text-3xs text-text-muted uppercase tracking-wider mb-1">Kiro</div>
+                <span className="inline-block px-2.5 py-1 rounded text-3xs font-semibold bg-primary/20 text-primary border border-primary/30">
+                  {t("reasoning", { value: kiroReasoningEffort })}
+                </span>
+              </div>
+            )}
             <div className="min-w-[120px] flex-1">
               <div className="text-3xs text-text-muted uppercase tracking-wider mb-1">
                 {t("provider")}
@@ -945,11 +1024,24 @@ export function RequestLoggerDetailPanel({
                 </span>
               </div>
             </div>
+            {isKiro && kiroReasoningEffort && (
+              <div data-testid="kiro-reasoning-effort">
+                <div className="text-3xs text-text-muted uppercase tracking-wider mb-1">Kiro</div>
+                <span className="inline-block px-2.5 py-1 rounded text-3xs font-semibold bg-primary/20 text-primary border border-primary/30">
+                  {t("reasoning", { value: kiroReasoningEffort })}
+                </span>
+              </div>
+            )}
             <div>
               <div className="text-3xs text-text-muted uppercase tracking-wider mb-1">
                 {t("model")}
               </div>
               <div className="text-sm font-medium text-primary font-mono">{log.model}</div>
+              {log.effective_reasoning_effort && (
+                <div className="text-xs text-text-muted">
+                  {t("effectiveReasoningEffort")}: {log.effective_reasoning_effort}
+                </div>
+              )}
             </div>
             <div>
               <div className="text-3xs text-text-muted uppercase tracking-wider mb-1">
@@ -1292,6 +1384,16 @@ export function RequestLoggerDetailPanel({
           loadingNotice
         ) : (
           <>
+            {kiroLegacyRequestJson && (
+              <div
+                className="flex items-start gap-2 rounded-xl border border-warning/30 bg-warning/10 px-3 py-2 text-xs text-warning"
+                data-testid="kiro-wire-payload-unavailable"
+              >
+                <Icon name="info" size={16} />
+                <p>{t("detailedPayloadInfo")}</p>
+              </div>
+            )}
+
             {payloadSections.length > 0 &&
               payloadSections.map((section) => (
                 <PayloadSection

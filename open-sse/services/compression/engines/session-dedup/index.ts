@@ -222,38 +222,27 @@ function dedupMessageTexts(
     return { deduped, dedupCount };
   }
 
-  // Multi-message case: apply cross-turn dedup.
-  // Pass 1: for each message, extract suffix blocks and record first ownership.
+  // Multi-message case: single-pass cross-turn dedup.
+  // `msgTexts` is emitted in ascending (messageIndex, slot) order by processMessages,
+  // so every earlier message is already registered in `firstSeen` when a later message
+  // is scanned. Current-turn messages are skipped entirely (Pass 2 never rewrote them).
   // `firstSeen`: sha → { ownerMsgIdx, block }
   const firstSeen = new Map<string, { ownerMsgIdx: number; block: string }>();
 
-  for (const { msgIdx, text } of msgTexts) {
-    const lines = text.split("\n");
-    const blocks = findSuffixBlocks(lines, minBlockChars);
-    for (const { block } of blocks) {
-      const sha = hashBlock(block);
-      if (!firstSeen.has(sha)) {
-        firstSeen.set(sha, { ownerMsgIdx: msgIdx, block });
-      }
-    }
-  }
-
-  // Pass 2: for each message, find blocks that were FIRST seen in an earlier message.
-  // The current turn is never rewritten: a re-read tool result replaced by a marker
-  // reads to the model as a lost read, and it reads the file again another way.
   for (const { msgIdx, messageIndex, text } of msgTexts) {
     if (messageIndex >= currentTurnStart) continue;
     const lines = text.split("\n");
     const blocks = findSuffixBlocks(lines, minBlockChars);
 
-    // Collect blocks that are duplicates (owned by an earlier message).
+    // Register first ownership and collect blocks first seen in an earlier message.
     const dupBlocks: Array<{ block: string; sha: string }> = [];
     for (const { block } of blocks) {
       const sha = hashBlock(block);
       const owner = firstSeen.get(sha);
-      // owner.block === block guards against a (now astronomically unlikely) hash
-      // collision substituting a marker that would reference the wrong block.
-      if (owner && owner.ownerMsgIdx < msgIdx && owner.block === block) {
+      if (!owner) {
+        firstSeen.set(sha, { ownerMsgIdx: msgIdx, block });
+      } else if (owner.ownerMsgIdx < msgIdx && owner.block === block) {
+        // owner.block === block guards against a hash collision substituting a wrong marker.
         dupBlocks.push({ block, sha });
       }
     }

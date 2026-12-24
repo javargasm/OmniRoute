@@ -167,6 +167,7 @@ export type ExecuteProviderRequestDeps = {
   clientResponseFormat: string | null | undefined;
   connectionId: string | null | undefined;
   contextEditingEnabled?: boolean;
+  conversationId?: string | null;
   correlationId: string | null | undefined;
   credentials:
     | (Record<string, unknown> & { createModelAvailabilityObserver?: ModelAvailabilityObserver })
@@ -346,6 +347,7 @@ export async function executeProviderRequest(
     clientResponseFormat,
     connectionId,
     contextEditingEnabled,
+    conversationId,
     correlationId,
     credentials,
     dedupEnabled,
@@ -682,6 +684,7 @@ export async function executeProviderRequest(
                         nonReplayableRequest,
                         contextEditing: { enabled: contextEditingEnabled },
                         correlationId,
+                        conversationId,
                       });
                     }),
                 });
@@ -912,6 +915,7 @@ export async function executeProviderRequest(
                           accountFailoverAvailable: false,
                           contextEditing: { enabled: contextEditingEnabled },
                           correlationId,
+                          conversationId,
                         });
                       }),
                   });

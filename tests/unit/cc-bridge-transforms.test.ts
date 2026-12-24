@@ -53,6 +53,7 @@ test("DEFAULT_CC_BRIDGE_PIPELINE places billing header at [0] and identity at [1
   );
   const blocks = result.body.system as any[];
   assert.ok(blocks[0].text.startsWith("x-anthropic-billing-header: cc_version=2.1.347.fc7;"));
+
   assert.equal(blocks[1].text, CLAUDE_AGENT_SDK_IDENTITY);
 });
 

@@ -52,6 +52,7 @@
         "Accept": "text/event-stream",
         "Content-Type": "application/json",
         "User-Agent": "claude-cli/2.1.347 (external, sdk-cli)",
+
         "X-Stainless-Arch": "<ARCH>",
         "X-Stainless-Lang": "js",
         "X-Stainless-OS": "MacOS",
@@ -71,6 +72,7 @@
         "Accept": "application/json",
         "Content-Type": "application/json",
         "User-Agent": "claude-cli/2.1.347 (external, sdk-cli)",
+
         "X-Stainless-Arch": "<ARCH>",
         "X-Stainless-Lang": "js",
         "X-Stainless-OS": "MacOS",
@@ -90,6 +92,7 @@
         "Accept": "text/event-stream",
         "Content-Type": "application/json",
         "User-Agent": "claude-cli/2.1.347 (external, sdk-cli)",
+
         "X-Stainless-Arch": "<ARCH>",
         "X-Stainless-Lang": "js",
         "X-Stainless-OS": "MacOS",
@@ -6476,6 +6479,7 @@
     "headers": {
       "apiKey": {
         "Accept": "text/event-stream",
+        "Accept-Encoding": "gzip",
         "Authorization": "Bearer <TOK>",
         "Content-Type": "application/json"
       },
@@ -6485,6 +6489,7 @@
       },
       "oauth": {
         "Accept": "text/event-stream",
+        "Accept-Encoding": "gzip",
         "Authorization": "Bearer <TOK>",
         "Content-Type": "application/json"
       }

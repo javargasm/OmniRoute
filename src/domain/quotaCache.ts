@@ -62,6 +62,10 @@ import {
   isExplicitClaudeQuota429Text,
   isClaudeQuotaMetadata,
 } from "@omniroute/open-sse/services/usage/claudeQuota.ts";
+import {
+  registerClaudeUsageHeaderObserver,
+  type ClaudeUsageHeaderEvent,
+} from "@omniroute/open-sse/services/usage/claude.ts";
 import { readClaudeUsageLimitConfig } from "@omniroute/open-sse/services/claudeLowPriority.ts";
 import { isClaudeModelCreditEntitlementText } from "@omniroute/open-sse/services/quotaTextCooldowns.ts";
 import type { ClaudeQuotaMetadata } from "@omniroute/open-sse/services/usage/quota.ts";
@@ -925,6 +929,17 @@ function setQuotaCacheInner(
       : new Set<string>();
   const exhausted = isExhausted(quotas);
   if (isTelemetryOnlyRefresh(prior, quotas, modelQuotas)) return;
+  // An incomplete reading with zero windows carries no new facts — never let it wipe
+  // already-known quota windows (such as live Claude response-header observations).
+  if (
+    options.complete !== true &&
+    Object.keys(quotas).length === 0 &&
+    Object.keys(modelQuotas).length === 0 &&
+    prior &&
+    (Object.keys(prior.quotas).length > 0 || Object.keys(prior.modelQuotas).length > 0)
+  ) {
+    return;
+  }
   const entry: QuotaCacheEntry = {
     connectionId,
     provider,
@@ -939,9 +954,16 @@ function setQuotaCacheInner(
       prior?.fetchedAt,
       prior?.burnMetrics,
       quotas,
-      Date.now()
+      observedAt
     ),
   };
+  if (
+    resolveProviderId(provider) === "claude" &&
+    typeof prior?.claudeHeaderExhaustedAt === "number" &&
+    isClaudeQuotaExhaustedForRequest(entry, null, observedAt)
+  ) {
+    entry.claudeHeaderExhaustedAt = prior.claudeHeaderExhaustedAt;
+  }
   const codexOwnerEpoch = tagCodexOwnerEpoch(entry);
   getState().cache.set(connectionId, entry);
   bumpAvailabilityCacheVersion();
@@ -1014,10 +1036,93 @@ function codexSnapshotMatchesOwner(
   return metadata.codexOwnerEpoch ? metadata.codexOwnerEpoch === owner.epoch : !owner.replaced;
 }
 
+/**
+ * Update the in-memory Claude quota cache directly from live OAuth response headers
+ * (`anthropic-ratelimit-unified-*`) without waiting for the periodic `/api/oauth/usage` poll.
+ */
+export function applyClaudeUsageHeadersToQuotaCache(event: ClaudeUsageHeaderEvent): void {
+  const { connectionId, quotas: rawObserved, statusRejected, observedAt } = event;
+  if (!connectionId || !rawObserved || Object.keys(rawObserved).length === 0) return;
+  const observed = normalizeConnectionQuotas(rawObserved, "claude");
+  if (Object.keys(observed).length === 0) return;
+
+  const { cache } = getState();
+  const prior = cache.get(connectionId);
+  const keepPrior = prior && resolveProviderId(prior.provider) === "claude";
+  const mergedQuotas: Record<string, QuotaInfo> = {
+    ...(keepPrior ? prior.quotas : {}),
+    ...observed,
+  };
+  const modelQuotas =
+    keepPrior && observedAt - prior.fetchedAt < ACTIVE_TTL_MS ? { ...prior.modelQuotas } : {};
+  const exhausted = isExhausted(mergedQuotas);
+  const hasBlockingObserved = Object.values(observed).some(
+    (quota) =>
+      isActiveClaudeExhaustion(quota, observedAt) ||
+      (statusRejected && isBlockingClaudeQuota(quota) && quota.remainingPercentage <= 0)
+  );
+  if (hasBlockingObserved) {
+    unmarkQuotaHealthy(connectionId);
+  }
+  const entry: QuotaCacheEntry = {
+    connectionId,
+    provider: "claude",
+    quotas: mergedQuotas,
+    modelQuotas,
+    fetchedAt: observedAt,
+    exhausted,
+    nextResetAt: exhausted ? preserveParkDeadline(earliestResetAt(mergedQuotas), prior) : null,
+    burnMetrics: keepPrior ? prior.burnMetrics : undefined,
+    claudeHeaderExhaustedAt: hasBlockingObserved ? observedAt : undefined,
+  };
+  cache.set(connectionId, entry);
+  bumpAvailabilityCacheVersion();
+}
+
+registerClaudeUsageHeaderObserver(applyClaudeUsageHeadersToQuotaCache);
+
+/** True when a live Claude response since `sinceMs` reported an active exhausted window. */
+export function hasRecentClaudeHeaderExhaustion(connectionId: string, sinceMs: number): boolean {
+  const entry = getState().cache.get(connectionId);
+  if (!entry || resolveProviderId(entry.provider) !== "claude") return false;
+  return (
+    typeof entry.claudeHeaderExhaustedAt === "number" && entry.claudeHeaderExhaustedAt >= sinceMs
+  );
+}
+
+function hydrateClaudeWindowMetadata(
+  windowKey: string,
+  remainingPercentage: number,
+  rawMetadata: unknown
+): ClaudeQuotaMetadata | undefined {
+  if (rawMetadata && typeof rawMetadata === "object" && "claudeQuota" in rawMetadata) {
+    const candidate = (rawMetadata as { claudeQuota?: unknown }).claudeQuota;
+    if (isClaudeQuotaMetadata(candidate)) return candidate;
+  }
+  const normalized = normalizeWindowKey(windowKey);
+  const kind =
+    normalized === "session 5h" || normalized === "session"
+      ? "session"
+      : normalized === "weekly 7d" || normalized === "weekly"
+        ? "weekly_all"
+        : null;
+  if (!kind) return undefined;
+  const blocked = remainingPercentage <= 0;
+  return {
+    kind,
+    active: blocked,
+    severity: blocked ? "critical" : null,
+    scopeKey: null,
+    modelId: null,
+    modelDisplayName: null,
+  };
+}
+
 function parseSnapshotMetadata(rawData: unknown): {
   fractionReported?: false;
   displayName?: string;
   windowSeconds?: number;
+  rawMetadata?: unknown;
 } {
   try {
     const metadata = typeof rawData === "string" ? JSON.parse(rawData) : rawData;
@@ -1061,23 +1166,32 @@ function buildQuotaEntryFromSnapshots(
     const windowKey = camelSnapshot.windowKey ?? snapshot.window_key;
     if (!windowKey) continue;
     provider = provider || snapshot.provider || "";
-    const { displayName, windowSeconds, fractionReported } = parseSnapshotMetadata(
-      camelSnapshot.rawData ?? snapshot.raw_data
-    );
+    const {
+      displayName,
+      windowSeconds,
+      fractionReported,
+      rawMetadata: parsedRawMetadata,
+    } = parseSnapshotMetadata(camelSnapshot.rawData ?? snapshot.raw_data);
     // Older Vertex spend snapshots are local counters, not provider limits.
     const isLegacyVertexSpend =
       (provider === "vertex" || provider === "vertex-partner") && windowKey === "spend";
     const createdAtVal = camelSnapshot.createdAt ?? snapshot.created_at;
     const createdAtMs = createdAtVal ? parseDate(createdAtVal) : null;
+    const remainingPercentage = clampPercent(
+      Number(camelSnapshot.remainingPercentage ?? snapshot.remaining_percentage ?? 0)
+    );
+    const claudeQuota =
+      resolveProviderId(provider) === "claude"
+        ? hydrateClaudeWindowMetadata(windowKey, remainingPercentage, parsedRawMetadata)
+        : undefined;
     quotas[windowKey] = {
       ...(provider === "codex" ? { observedAt: createdAtMs ?? 0 } : {}),
-      remainingPercentage: clampPercent(
-        Number(camelSnapshot.remainingPercentage ?? snapshot.remaining_percentage ?? 0)
-      ),
+      remainingPercentage,
       resetAt: camelSnapshot.nextResetAt ?? snapshot.next_reset_at ?? null,
       fractionReported: isLegacyVertexSpend ? false : fractionReported,
       ...(displayName ? { displayName } : {}),
       ...(windowSeconds !== undefined ? { windowSeconds } : {}),
+      ...(claudeQuota ? { claudeQuota } : {}),
     };
     const snapshotWindowDurationMs =
       camelSnapshot.windowDurationMs ?? snapshot.window_duration_ms ?? null;
@@ -1143,6 +1257,9 @@ export function isAccountQuotaExhausted(connectionId: string): boolean {
   const entry = getQuotaCache(connectionId) || hydrateQuotaCacheFromSnapshots(connectionId);
   if (!entry) return false;
   if (entry.provider === "codex") return isCodexQuotaExhausted(connectionId, entry, null);
+  if (resolveProviderId(entry.provider) === "claude") {
+    return isClaudeQuotaExhaustedForRequest(entry, null, Date.now());
+  }
   if (!entry.exhausted) return false;
 
   const now = Date.now();

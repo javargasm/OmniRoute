@@ -11,6 +11,7 @@ const RESTRICTION_LABELS = {
   api_key_quota: "the API key's quota scope",
   combo_pin: "the combo connection pin / allowlist",
   routing_allowlist: "the routing connection allowlist",
+  claude_seat_pin: "the API key's pinned Claude seat",
 } as const;
 export type ConnectionRestrictionSource = keyof typeof RESTRICTION_LABELS;
 

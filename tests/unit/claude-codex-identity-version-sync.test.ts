@@ -53,6 +53,7 @@ test("Claude CLI wire versions match the captured 2.1.347 binary", () => {
   assert.equal(canonical.CLAUDE_CODE_CLIENT_VERSION, "2.1.347");
   assert.equal(canonical.CLAUDE_CODE_CLIENT_BUILD_REVISION, "fc7");
   assert.equal(canonical.CLAUDE_CODE_CLIENT_BILLING_VERSION, "2.1.347.fc7");
+
   assert.equal(canonical.CLAUDE_CODE_SDK_PACKAGE_VERSION, "0.128.0");
   assert.equal(canonical.CLAUDE_CODE_RUNTIME_VERSION, "v26.12.1");
   assert.equal(

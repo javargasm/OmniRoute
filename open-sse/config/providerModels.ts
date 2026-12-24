@@ -1,4 +1,8 @@
 import { generateModels, generateAliasMap, type RegistryModel } from "./providerRegistry.ts";
+import {
+  getCodexReasoningLevels,
+  splitCodexReasoningSuffix,
+} from "../executors/codex/reasoningSuffix.ts";
 import { getVertexModelTargetFormat } from "./vertexModels.ts";
 import { isCheaperInferenceBatchVariant } from "./providers/registry/cheaperinference/modelPolicy.ts";
 import {
@@ -493,11 +497,17 @@ export function getModelsByProviderId(providerId: string): RegistryModel[] {
   return PROVIDER_MODELS[alias] || [];
 }
 
+// #6354: reasoning-heavy tier — more header-wait room than the global default. The
+// registry sets it on hand-written Codex -high/-xhigh variants; variants derived from
+// discovered reasoning levels (no registry row) get the same value.
+const CODEX_REASONING_HEAVY_TIMEOUT_MS = 1200000;
+
 /**
  * Model-level upstream header-response timeout override, when the registry
- * entry for `modelId` sets one (#6354). Returns `undefined` when the model
- * isn't found or has no override, so callers can fall through to the
- * provider-level/global defaults unchanged.
+ * entry for `modelId` sets one (#6354), or when `modelId` is a Codex -high/-xhigh
+ * variant of a model whose discovered reasoning levels declare that tier.
+ * Returns `undefined` when the model isn't found or has no override, so callers
+ * can fall through to the provider-level/global defaults unchanged.
  */
 export function getModelTimeoutMs(aliasOrId: string, modelId: string): number | undefined {
   // Callers (e.g. chatCore's timeout resolution) pass the raw provider id
@@ -505,14 +515,22 @@ export function getModelTimeoutMs(aliasOrId: string, modelId: string): number | 
   // — resolve id→alias the same way getProviderModels()/getModelsByProviderId()
   // do, so the override actually resolves (#6354).
   const alias = PROVIDER_ID_TO_ALIAS[aliasOrId] || aliasOrId;
-  return getProviderModel(alias, modelId)?.timeoutMs;
+  const registryTimeoutMs = getProviderModel(alias, modelId)?.timeoutMs;
+  if (registryTimeoutMs !== undefined || alias !== "cx") return registryTimeoutMs;
+
+  const { baseModel, effort } = splitCodexReasoningSuffix(modelId.replace(/^(?:codex|cx)\//, ""));
+  return (effort === "high" || effort === "xhigh") &&
+    getCodexReasoningLevels(baseModel)?.includes(effort)
+    ? CODEX_REASONING_HEAVY_TIMEOUT_MS
+    : undefined;
 }
 
 const CLAUDE_MODEL_PATTERN = /(?:^|[\/._-])claude(?:[._-]|$)/;
 // Anthropic effort docs (platform.claude.com/docs/en/build-with-claude/effort), `max`
 // row: Fable and Mythos (every version, incl. Mythos Preview), Opus 4.6+, Sonnet 4.6+
-// and Haiku 5.5+. Versions are encoded as major * 100 + minor. Families not listed
-// here stay allowed so a new Claude family is not blocked before the docs list it.
+// (incl. Sonnet 5.5, live-verified 200 on Claude OAuth) and Haiku 5.5+. Versions are
+// encoded as major * 100 + minor. Families not listed here stay allowed so a new
+// Claude family is not blocked before the docs list it.
 const CLAUDE_MAX_EFFORT_MIN_VERSION: ReadonlyMap<string, number> = new Map([
   ["fable", 0],
   ["mythos", 0],
@@ -521,6 +539,7 @@ const CLAUDE_MAX_EFFORT_MIN_VERSION: ReadonlyMap<string, number> = new Map([
   ["haiku", 505],
 ]);
 // Same page, `xhigh` row: Fable and Mythos, Opus 4.7+, Sonnet 5+ and Haiku 5.5+.
+
 const CLAUDE_XHIGH_EFFORT_MIN_VERSION: ReadonlyMap<string, number> = new Map([
   ["fable", 0],
   ["mythos", 0],
@@ -613,10 +632,17 @@ function findCanonicalClaudeEffortModel(modelId: string): RegistryModel | undefi
   const claudeOffset = claudeMatch[0]?.indexOf("claude") ?? 0;
   const claudeStart = (claudeMatch.index ?? 0) + Math.max(claudeOffset, 0);
   const claudeScopedId = id.slice(claudeStart).replace(/\.(?=\d)/g, "-");
-  const candidates = [claudeScopedId];
-  if (claudeScopedId.endsWith("-thinking")) {
-    candidates.push(claudeScopedId.slice(0, -"-thinking".length));
-  }
+  const candidates: string[] = [];
+  const pushCandidate = (value: string) => {
+    if (value && !candidates.includes(value)) candidates.push(value);
+  };
+  pushCandidate(claudeScopedId);
+  const withoutThinking = claudeScopedId.endsWith("-thinking")
+    ? claudeScopedId.slice(0, -"-thinking".length)
+    : claudeScopedId;
+  pushCandidate(withoutThinking);
+  const withoutDate = withoutThinking.replace(/-\d{8}$/, "");
+  pushCandidate(withoutDate);
 
   const claudeModels = getModelsByProviderId("claude");
   for (const candidate of candidates) {
@@ -672,7 +698,8 @@ export function supportsXHighEffort(aliasOrId: string, modelId: string): boolean
   // A claude-<family>-<version> id outside the claude catalog follows the published
   // version rule. Other unlisted models and models without an explicit flag pass through.
   const parsed = parseClaudeFamilyVersion(modelId);
-  if (parsed === undefined || parsed === "legacy") return true;
+  if (parsed === undefined) return true;
+  if (parsed === "legacy") return false;
   return meetsClaudeMinVersion(parsed, CLAUDE_XHIGH_EFFORT_MIN_VERSION);
 }
 

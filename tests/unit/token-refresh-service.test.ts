@@ -343,9 +343,11 @@ test("refreshClaudeOAuthToken posts the anthropic oauth refresh contract", async
   );
 
   assert.equal(calls[0].url, OAUTH_ENDPOINTS.anthropic.token);
-  assert.equal(calls[0].options.headers["anthropic-beta"], "oauth-2025-04-20");
-  assert.match(calls[0].options.body, /grant_type=refresh_token/);
-  assert.match(calls[0].options.body, /client_id=/);
+  assert.equal(calls[0].options.headers["Content-Type"], "application/json");
+  const parsedBody = JSON.parse(calls[0].options.body);
+  assert.equal(parsedBody.grant_type, "refresh_token");
+  assert.equal(parsedBody.refresh_token, "claude-refresh");
+  assert.ok(parsedBody.client_id);
 });
 
 test("refreshGoogleToken exchanges refresh tokens against the shared google endpoint", async () => {
@@ -505,6 +507,41 @@ test("refreshKiroToken uses stored region for AWS OIDC refresh without authMetho
     refreshToken: "kiro-refresh",
     grantType: "refresh_token",
   });
+});
+
+test("refreshKiroToken sanitizes an invalid persisted AWS OIDC region to us-east-1 (GHSA-6mwv-4mrm-5p3m)", async () => {
+  const log = createLog();
+  const urls: string[] = [];
+
+  await withMockedFetch(
+    async (url) => {
+      urls.push(String(url));
+      return jsonResponse({ accessToken: "sanitized-ok", expiresIn: 3600 });
+    },
+    async () => {
+      const result = await refreshKiroToken(
+        "kiro-refresh",
+        {
+          clientId: "aws-client",
+          clientSecret: "aws-secret",
+          region: "evil.example.com/path",
+        },
+        log
+      );
+
+      assert.equal(result?.accessToken, "sanitized-ok");
+    }
+  );
+
+  assert.deepEqual(urls, ["https://oidc.us-east-1.amazonaws.com/token"]);
+  assert.ok(
+    log.entries.some(
+      (entry) =>
+        entry.level === "warn" &&
+        entry.message === "Ignoring invalid Kiro region for OIDC refresh; using us-east-1"
+    ),
+    `expected sanitized-region warn log entry, got: ${JSON.stringify(log.entries)}`
+  );
 });
 
 test("refreshKiroToken falls back to the social-auth refresh endpoint", async () => {
@@ -826,70 +863,79 @@ test("supportsTokenRefresh, isUnrecoverableRefreshError and formatProviderCreden
 
 test("getAccessToken discovers projectId for antigravity when stored value is empty", async () => {
   const log = createLog();
-  const { clearAntigravityProjectCache } = await import("../../open-sse/services/antigravityProjectBootstrap.ts");
+  const { clearAntigravityProjectCache } =
+    await import("../../open-sse/services/antigravityProjectBootstrap.ts");
   clearAntigravityProjectCache();
 
   let fetchCalls: string[] = [];
-  await withMockedFetch(async (url, init) => {
-    const urlStr = String(url);
-    fetchCalls.push(urlStr);
-    if (urlStr.includes("oauth2.googleapis.com/token")) {
-      return jsonResponse({
-        access_token: "new-token-1",
-        refresh_token: "new-refresh",
-        expires_in: 3600,
+  await withMockedFetch(
+    async (url, init) => {
+      const urlStr = String(url);
+      fetchCalls.push(urlStr);
+      if (urlStr.includes("oauth2.googleapis.com/token")) {
+        return jsonResponse({
+          access_token: "new-token-1",
+          refresh_token: "new-refresh",
+          expires_in: 3600,
+        });
+      }
+      if (urlStr.includes("loadCodeAssist")) {
+        return jsonResponse({ cloudaicompanionProject: "discovered-project" });
+      }
+      return new Response("not found", { status: 404 });
+    },
+    async () => {
+      const result = await getAccessToken("antigravity", {
+        refreshToken: "refresh",
+        projectId: "",
+        connectionId: "conn-1",
+        providerSpecificData: {},
       });
+      assert.equal(result.projectId, "discovered-project");
+      assert.ok(
+        fetchCalls.some((u) => u.includes("loadCodeAssist")),
+        "should call loadCodeAssist"
+      );
     }
-    if (urlStr.includes("loadCodeAssist")) {
-      return jsonResponse({ cloudaicompanionProject: "discovered-project" });
-    }
-    return new Response("not found", { status: 404 });
-  }, async () => {
-    const result = await getAccessToken("antigravity", {
-      refreshToken: "refresh",
-      projectId: "",
-      connectionId: "conn-1",
-      providerSpecificData: {},
-    });
-    assert.equal(result.projectId, "discovered-project");
-    assert.ok(fetchCalls.some((u) => u.includes("loadCodeAssist")), "should call loadCodeAssist");
-  });
+  );
   clearAntigravityProjectCache();
 });
-
 
 test("getAccessToken handles projectId discovery failure gracefully for antigravity", async () => {
   const log = createLog();
-  const { clearAntigravityProjectCache } = await import("../../open-sse/services/antigravityProjectBootstrap.ts");
+  const { clearAntigravityProjectCache } =
+    await import("../../open-sse/services/antigravityProjectBootstrap.ts");
   clearAntigravityProjectCache();
   tokenRefresh._clearTokenRotationMap();
 
-  await withMockedFetch(async (url) => {
-    const urlStr = String(url);
-    if (urlStr.includes("oauth2.googleapis.com/token")) {
-      return jsonResponse({
-        access_token: "new-token-3",
-        refresh_token: "new-refresh",
-        expires_in: 3600,
+  await withMockedFetch(
+    async (url) => {
+      const urlStr = String(url);
+      if (urlStr.includes("oauth2.googleapis.com/token")) {
+        return jsonResponse({
+          access_token: "new-token-3",
+          refresh_token: "new-refresh",
+          expires_in: 3600,
+        });
+      }
+      if (urlStr.includes("loadCodeAssist")) {
+        return new Response("server error", { status: 500 });
+      }
+      return new Response("not found", { status: 404 });
+    },
+    async () => {
+      const result = await getAccessToken("antigravity", {
+        refreshToken: "refresh",
+        projectId: "",
+        connectionId: "conn-1",
+        providerSpecificData: {},
       });
+      assert.equal(result.accessToken, "new-token-3");
+      assert.ok(result, "should return a result without throwing");
     }
-    if (urlStr.includes("loadCodeAssist")) {
-      return new Response("server error", { status: 500 });
-    }
-    return new Response("not found", { status: 404 });
-  }, async () => {
-    const result = await getAccessToken("antigravity", {
-      refreshToken: "refresh",
-      projectId: "",
-      connectionId: "conn-1",
-      providerSpecificData: {},
-    });
-    assert.equal(result.accessToken, "new-token-3");
-    assert.ok(result, "should return a result without throwing");
-  });
+  );
   clearAntigravityProjectCache();
 });
-
 
 test("getAccessToken deduplicates concurrent refreshes for the same provider and token", async () => {
   const log = createLog();
@@ -962,7 +1008,11 @@ test("getAccessToken cleans the in-flight cache after resolve and separates diff
             log
           );
 
-          assert.equal(fetchCount, 2, "same consumed refresh token is served from the rotation map");
+          assert.equal(
+            fetchCount,
+            2,
+            "same consumed refresh token is served from the rotation map"
+          );
           assert.equal(first.accessToken, "access-refresh-a");
           assert.equal(second.accessToken, "access-refresh-a");
           assert.equal(second.refreshToken, "next-refresh-a");

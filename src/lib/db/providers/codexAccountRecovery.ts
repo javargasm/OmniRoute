@@ -143,8 +143,13 @@ export async function syncCodexQuotaObservation(
   id: string,
   usage: RecordValue,
   expected: unknown,
-  observedAt = new Date().toISOString()
+  observedAtOrOnConflict?: string | (() => void),
+  maybeOnConflict?: () => void
 ) {
+  const observedAt =
+    typeof observedAtOrOnConflict === "string" ? observedAtOrOnConflict : new Date().toISOString();
+  const onConflict =
+    typeof observedAtOrOnConflict === "function" ? observedAtOrOnConflict : maybeOnConflict;
   if (usage.message || usage._stale) return null;
   const quotas = toRecord(usage.quotas);
   if (!Object.keys(quotas).length) return null;
@@ -163,7 +168,8 @@ export async function syncCodexQuotaObservation(
         typeof window.total === "number" &&
         Number.isFinite(window.total) &&
         window.total > 0;
-      if (!valid(session) && !valid(weekly)) continue;
+      const hasWindows = valid(session) || valid(weekly);
+      if (!hasWindows && !complete) continue;
       const keys = [
         "codexScopeRateLimitedUntil",
         "codexScopeRateLimitSource",
@@ -176,8 +182,11 @@ export async function syncCodexQuotaObservation(
             JSON.stringify(toRecord(data[key])[scope]) !==
             JSON.stringify(toRecord(before[key])[scope])
         )
-      )
+      ) {
+        onConflict?.();
         continue;
+      }
+      if (!hasWindows) continue;
       const byScope = { ...toRecord(data.codexQuotaStateByScope) };
       const snapshot: RecordValue = { observedAt };
       for (const [window, suffix] of [
@@ -192,9 +201,15 @@ export async function syncCodexQuotaObservation(
         });
       }
       const merged = mergeCodexQuotaObservation(toRecord(byScope[scope]), snapshot, { complete });
-      if (!merged) continue;
+      if (!merged) {
+        onConflict?.();
+        continue;
+      }
       byScope[scope] = merged;
       data.codexQuotaStateByScope = byScope;
+      if (toRecord(data.codexQuotaState).scope === scope) {
+        data.codexQuotaState = { ...merged, scope, updatedAt: snapshot.observedAt };
+      }
       if (scopeRecovered([session, weekly], valid, complete)) {
         clearScope(data, scope);
         released = true;

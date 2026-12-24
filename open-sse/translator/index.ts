@@ -424,6 +424,8 @@ export function translateRequest(
     preserveCacheControl?: boolean;
     signatureNamespace?: string | null;
     preCompressionBody?: Record<string, unknown> | null;
+    /** Client-supplied conversation/session identity, forwarded as `_sessionKey`. */
+    sessionKey?: string | null;
     reasoningCacheScope?: string | null;
     /** Video-derived requests must not replay retained reasoning from previous turns. */
     videoTranscriptSensitive?: boolean;
@@ -757,6 +759,8 @@ export function translateRequest(
         if (fromOpenAI) {
           const hasNs = options?.signatureNamespace != null;
           const hasPreCompression = options?.preCompressionBody != null;
+          const hasSessionKey =
+            typeof options?.sessionKey === "string" && options.sessionKey !== "";
           const hasCopilot = options?.copilotClient === true;
           const hasProvider = provider != null;
           const videoSensitive = options?.videoTranscriptSensitive === true;
@@ -765,6 +769,7 @@ export function translateRequest(
           const keepClientMarkers =
             options?.preserveCacheControl === true && targetFormat === FORMATS.CLAUDE;
           const translationCredentials =
+            hasSessionKey ||
             hasNs ||
             hasPreCompression ||
             hasCopilot ||
@@ -788,6 +793,7 @@ export function translateRequest(
                       }
                     : {}),
                   ...(hasPreCompression ? { _preCompressionBody: options.preCompressionBody } : {}),
+                  ...(hasSessionKey ? { _sessionKey: options.sessionKey } : {}),
                   ...(hasCopilot ? { _copilotClient: true } : {}),
                   ...(keepClientMarkers ? { _preserveCacheControl: true } : {}),
                   // Routed provider id so target translators can apply provider-specific
