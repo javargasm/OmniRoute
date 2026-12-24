@@ -14,7 +14,7 @@ import {
 } from "@omniroute/open-sse/config/codexClient.ts";
 import { applyCodexAccountHeaders } from "@omniroute/open-sse/services/codexAccountHeaders.ts";
 import { declaredInputModalities } from "@/lib/providerModels/inputModalities";
-import { readCodexReasoningMetadata } from "@/shared/reasoning/codexEfforts";
+import { getCodexWireEfforts, readCodexReasoningMetadata } from "@/shared/reasoning/codexEfforts";
 import type { DiscoveryFailure } from "@/shared/discovery/degradedCause";
 import {
   normalizeCodexEffortLevels,
@@ -523,7 +523,10 @@ function appendCodexEffortVariants(models: CodexDiscoveryModel[]): CodexDiscover
   return models.flatMap((model) => {
     // An effort variant (e.g. `gpt-6-sol-max`) never gets variants of its own.
     if (splitCodexReasoningSuffix(model.id).effort !== null) return [model];
-    const variants = normalizeCodexEffortLevels(model.supportedThinkingEfforts)
+    const declaredEfforts = isAstraSlug(model.id)
+      ? getCodexWireEfforts(model.supportedThinkingEfforts ?? [], model.id)
+      : model.supportedThinkingEfforts;
+    const variants = normalizeCodexEffortLevels(declaredEfforts)
       .reverse()
       .filter((level) => !listedIds.has(`${model.id}-${level}`))
       .map((level) => buildCodexEffortVariant(model, level));

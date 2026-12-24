@@ -22,6 +22,7 @@ import {
 import {
   BaseExecutor,
   mergeUpstreamExtraHeaders,
+  sanitizeReasoningEffortForProvider,
   setUserAgentHeader,
   type ExecutorLog,
   type ExecuteInput,
@@ -1070,12 +1071,20 @@ export class CodexExecutor extends BaseExecutor {
     );
     mergeUpstreamExtraHeaders(headers, nextInput.upstreamExtraHeaders);
 
-    const transformedBody = (await this.transformRequest(
+    const rawTransformedBody = (await this.transformRequest(
       nextInput.model,
       nextInput.body,
       true,
       nextInput.credentials
     )) as Record<string, unknown>;
+    const transformedBody = sanitizeReasoningEffortForProvider(
+      rawTransformedBody,
+      this.provider,
+      typeof rawTransformedBody.model === "string" && rawTransformedBody.model
+        ? rawTransformedBody.model
+        : nextInput.model,
+      input.log
+    ) as Record<string, unknown>;
     applyCodexCacheSessionHeader(headers, transformedBody, nextInput.credentials);
     // transformRequest has resolved the catalog ID. Preserve literal suffixed IDs.
     transformedBody.model ||= getCodexUpstreamModel(nextInput.model);

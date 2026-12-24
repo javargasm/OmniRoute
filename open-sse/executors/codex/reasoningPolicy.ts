@@ -187,6 +187,7 @@ function selectCodexReasoning(
     ...reasoning,
     effort:
       !hasCatalog &&
+      !isAstraSlug(split.baseModel) &&
       (legacyEffortCap(split.baseModel) || getCodexMaxEffort(split.baseModel)) &&
       resolved === "ultra"
         ? "max"
