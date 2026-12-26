@@ -131,6 +131,50 @@ function responsesObject() {
   };
 }
 
+test("web_search JSON supplies cached_tokens without changing internal cache evidence", async () => {
+  const original = responsesObject();
+  const usage = {
+    ...original.usage,
+    estimated: true,
+    usage_evidence: { cacheRead: { source: "unknown" } },
+    input_tokens_details: { cache_write_tokens: 0, cache_creation_tokens: 0 },
+  };
+  const body = { ...original, usage };
+  const before = structuredClone(body);
+  const response = maybeWrapForcedNonStreamingResponsesJson({
+    clientRequestedResponsesStream: false,
+    body,
+    headers: { "Content-Type": "application/json" },
+  });
+  const text = await response.text();
+  const payload = JSON.parse(text);
+  assert.equal(payload.usage.input_tokens_details.cached_tokens, 0);
+  assert.deepEqual(payload.usage.input_tokens_details, {
+    ...before.usage.input_tokens_details,
+    cached_tokens: 0,
+  });
+  assert.deepEqual(payload.output, before.output);
+  assert.deepEqual(body, before);
+  assert.equal(response.headers.get("Content-Length"), String(Buffer.byteLength(text)));
+});
+
+test("Responses JSON preserves reported cache counts and optional usage", async () => {
+  const original = responsesObject();
+  for (const usage of [
+    { ...original.usage, input_tokens_details: { cached_tokens: 7 } },
+    original.usage,
+    null,
+  ]) {
+    const body = { ...original, usage };
+    const response = maybeWrapForcedNonStreamingResponsesJson({
+      clientRequestedResponsesStream: false,
+      body,
+      headers: { "Content-Type": "application/json" },
+    });
+    assert.deepEqual(await response.json(), body);
+  }
+});
+
 function parseEvents(sse: string) {
   return sse
     .split("\n\n")

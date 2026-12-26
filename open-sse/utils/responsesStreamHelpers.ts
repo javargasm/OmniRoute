@@ -245,7 +245,10 @@ function finiteUsageNumber(value: unknown): number | null {
  * a details field that is absent or not an object (including an explicit
  * `input_tokens_details: null`) is deliberately left untouched.
  */
-function normalizeUsageDetailCounters(current: JsonRecord, normalized: JsonRecord): boolean {
+export function normalizeResponsesUsageDetailCounters(
+  current: JsonRecord,
+  normalized: JsonRecord
+): boolean {
   let changed = false;
   for (const [field, required, optional] of RESPONSES_USAGE_DETAIL_COUNTERS) {
     const details = current[field];
@@ -300,7 +303,7 @@ export function normalizeResponsesCompletedUsage(parsed: unknown): boolean {
     current.input_tokens !== inputTokens ||
     current.output_tokens !== outputTokens ||
     current.total_tokens !== totalTokens;
-  const detailsChanged = normalizeUsageDetailCounters(current, normalized);
+  const detailsChanged = normalizeResponsesUsageDetailCounters(current, normalized);
   response.usage = normalized;
   return totalsChanged || detailsChanged;
 }
