@@ -10,6 +10,8 @@ import {
 import { enforceApiKeyPolicy } from "@/shared/utils/apiKeyPolicy";
 import { buildErrorBody } from "@omniroute/open-sse/utils/error";
 
+import { videoItem } from "../videoResponse";
+
 export async function OPTIONS() {
   return handleCorsOptions();
 }
@@ -51,6 +53,12 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
   if (itemScope.ok === false) return itemScope.response;
 
   const { id } = await params;
+  if (id.startsWith("file-av-"))
+    return videoItem(
+      request,
+      { apiKey: scope.apiKey ?? policy.apiKey, keyId: itemScope.apiKeyId },
+      id
+    );
   const file = getFile(id);
 
   // Session = operator, key = own rows only, null owner = denied
@@ -107,6 +115,8 @@ export async function DELETE(request: Request, { params }: { params: Promise<{ i
   if (auth.ok === false) return auth.response;
 
   const { id } = await params;
+  if (id.startsWith("file-av-"))
+    return videoItem(request, { apiKey: scope.apiKey ?? policy.apiKey, keyId: auth.apiKeyId }, id);
   const file = getFile(id);
 
   if (

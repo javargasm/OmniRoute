@@ -2,6 +2,11 @@ import type {
   HttpAttemptSelection,
   HttpAttemptRejectionSlot,
 } from "../utils/providerHttpAttempts.ts";
+import type { AstraVideoJob } from "../services/astraVideo/loop.ts";
+import {
+  executeAstraVideoStrategy,
+  rejectInvalidAstraRoute,
+} from "./chatCore/astraVideoStrategy.ts";
 import { finalizeTranslatedRequest } from "./chatCore/translatedRequestFinalize.ts";
 import { isPassiveCodex, adoptPassiveCodex } from "../services/tokenRefresh/passiveCodex.ts";
 import { isAntigravityRequestRefusal } from "../services/antigravity429Guard.ts";
@@ -493,7 +498,11 @@ function checkDirectChatPressure() {
  */
 // extractSystemRoleMessages extracted to chatCore/claudeSystemRole.ts (#3501); re-exported above so
 // existing importers (e.g. tests/unit/system-role-extraction.test.ts) keep resolving it from here.
-export async function handleChatCore(args: Parameters<typeof handleChatCoreInner>[0]) {
+export async function handleChatCore(
+  args: Parameters<typeof handleChatCoreInner>[0] & { astraVideo?: AstraVideoJob }
+) {
+  const refused = rejectInvalidAstraRoute(args);
+  if (refused) return refused;
   // One immutable owner snapshot for this invocation, including delayed stream callbacks.
   let fence: CodexConnectionFence | null = null;
   try {
@@ -514,8 +523,10 @@ export async function handleChatCore(args: Parameters<typeof handleChatCoreInner
     throw error;
   }
   return runWithCodexConnectionFence(fence, async () => {
-    const result = await withResilienceActionsContext([args], (forwarded) =>
-      handleChatCoreInner(forwarded)
+    const result = await withResilienceActionsContext([args], async (forwarded) =>
+      forwarded.astraVideo
+        ? executeAstraVideoStrategy(forwarded, forwarded.astraVideo, fence)
+        : handleChatCoreInner(forwarded)
     );
     if (result?.response) bindCodexResponseFence(result.response, fence);
     return result;

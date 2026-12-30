@@ -10,7 +10,10 @@ import { isRegisteredFeatureFlagEnabled } from "./registeredFeatureFlag.ts";
  * canResendAfterTransportError). Set by the executor for custom OpenAI-compatible nodes.
  */
 export const PROXY_FETCH_NO_REPLAY = Symbol.for("omniroute.proxyFetch.noReplay");
+/** Committed bytes: forbid even pre-connect retries, TLS fallback and relay forwarding. */
+export const PROXY_FETCH_SINGLE_ATTEMPT = Symbol.for("omniroute.proxyFetch.singleAttempt");
 export type FetchWithDispatcherOptions = RequestInit & {
+  [PROXY_FETCH_SINGLE_ATTEMPT]?: boolean;
   dispatcher?: unknown;
   connectGuard?: ConnectGuardMode;
   [PROXY_FETCH_NO_REPLAY]?: boolean;
@@ -252,6 +255,7 @@ export function requestHasNonReplayableBody(
   input: RequestInfo | URL,
   options: FetchWithDispatcherOptions
 ): boolean {
+  if (options[PROXY_FETCH_SINGLE_ATTEMPT]) return true;
   if (isStreamLikeBody(options.body as unknown)) return true;
   if (typeof Request !== "undefined" && input instanceof Request) {
     if (input.bodyUsed) return true;
@@ -284,7 +288,7 @@ export function isTlsRequestEligible(
   options: FetchWithDispatcherOptions
 ): boolean {
   if (typeof Request !== "undefined" && input instanceof Request) return false;
-  if (!isWreqBodySupported(options.body)) return false;
+  if (options[PROXY_FETCH_SINGLE_ATTEMPT] || !isWreqBodySupported(options.body)) return false;
   return Object.keys(options).every((key) => TLS_ALLOWED_OPTION_KEYS[key] === true);
 }
 

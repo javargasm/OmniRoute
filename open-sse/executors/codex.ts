@@ -13,7 +13,6 @@ import { isResponsesTerminalLine, RESPONSES_TERMINAL_EVENT_TYPES } from "./openc
 import { newestChromeProfile } from "../utils/browserProfiles.ts";
 import { getApiKeyCodexServiceTier } from "../../src/lib/providers/codexApiKeyServiceMode";
 import { buildErrorBody } from "../utils/error.ts";
-import { containsMediaKind } from "../utils/mediaParts.ts";
 import {
   getCodexModelScope,
   getCodexRateLimitKey,
@@ -68,6 +67,8 @@ import { getForcedReasoningEffort } from "../utils/reasoningRuleContext.ts";
 import { normalizeCodexVerbosity } from "../services/codexVerbosity.ts";
 import { getThinkingBudgetConfig, ThinkingMode } from "../services/thinkingBudget.ts";
 import { CORS_HEADERS } from "../utils/cors.ts";
+import { isCrossAccountCodexTurnState } from "../config/codexTurnState.ts";
+import { projectResponsesFailureUsage } from "../utils/streamErrorFormat.ts";
 import { projectCodexPublicError } from "../utils/codexPublicError.ts";
 import { classifyProviderSafetyError } from "../utils/providerSafety.ts";
 import { errorResponse } from "../utils/error.ts";
@@ -422,6 +423,9 @@ export function isCodexResponsesWebSocketRequired(_model: string, credentials: u
   // transport — even per-connection codexTransport=websocket falls back to the
   // HTTP Responses SSE endpoint.
   if (!isCodexWsGloballyEnabled()) return false;
+  // response.create cannot represent HTTP operations such as /compact or /<id>/cancel.
+  if (getResponsesSubpath((credentials as ProviderCredentials | null)?.requestEndpointPath))
+    return false;
   // OmniRoute is an HTTP→SSE gateway — WebSocket transport is unnecessary and
   // breaks when upstream requests go through an HTTP proxy (403 on WS upgrade).
   // Default to the standard HTTP Responses SSE endpoint for all Codex models.
@@ -497,7 +501,9 @@ function toCodexResponseFailedEvent(parsed: Record<string, unknown>): Record<str
 
   if (statusCode !== null) error.status_code = statusCode;
 
+  const usage = projectResponsesFailureUsage(response?.usage);
   return buildSyntheticResponsesFailedEvent({
+    ...(usage ? { usage } : {}),
     id: typeof response?.id === "string" ? response.id : buildSyntheticResponsesFailureId(),
     status: "failed",
     error,
@@ -835,26 +841,11 @@ function normalizeCodexWsHeaders(headers: Record<string, string>): Record<string
   return result;
 }
 
-/** Same audio detection as the combo media admission (requestMediaRequirements). */
-function requestCarriesAudio(body: unknown): boolean {
-  if (!body || typeof body !== "object") return false;
-  const { messages, input, contents, attachments } = body as Record<string, unknown>;
-  return containsMediaKind([{ content: [messages, input, contents, attachments] }], "audio");
-}
-
-/**
- * Requests the app-server adapter cannot honor. It forwards neither service tiers nor
- * inline audio (only text and input_image parts), so refuse instead of silently
- * ignoring an API-key override (especially a cost-controlling Standard mode) or
- * dropping the audio from the turn (#23657 review).
- */
+/** The app-server cannot enforce an API-key service tier override. */
 function codexAppServerRefusal(input: { credentials?: unknown; body?: unknown }) {
-  const message = getApiKeyCodexServiceTier(input.credentials)
-    ? "Forced API-key Codex service mode requires the HTTP or Responses WebSocket transport; the app-server transport cannot enforce it"
-    : requestCarriesAudio(input.body)
-      ? "Inline audio input requires the HTTP or Responses WebSocket transport; the app-server transport cannot forward it"
-      : null;
-  if (!message) return null;
+  if (!getApiKeyCodexServiceTier(input.credentials)) return null;
+  const message =
+    "Forced API-key Codex service mode requires the HTTP or Responses WebSocket transport; the app-server transport cannot enforce it";
   return {
     response: Response.json(buildErrorBody(400, message), { status: 400 }),
     url: "",
@@ -875,13 +866,39 @@ export class CodexExecutor extends BaseExecutor {
     super("codex", PROVIDERS.codex);
   }
 
-  async execute(input: ExecuteInput) {
+  async prepareCodexRequest(
+    input: ExecuteInput
+  ): Promise<
+    | { nextInput: ExecuteInput; appServerRequired: boolean }
+    | { response: Response; url: string; headers: Record<string, string>; transformedBody: unknown }
+  > {
     const requestBody = enforceCodexResponsesLiteParallelToolCalls(
       input.body,
       input.clientHeaders,
       input.model
     );
     const requestInput = requestBody === input.body ? input : { ...input, body: requestBody };
+    const previousId = (requestBody as { previous_response_id?: unknown } | null)
+      ?.previous_response_id;
+    // Dropping a foreign continuation silently would turn a follow-up into a new request.
+    if (
+      typeof previousId === "string" &&
+      previousId.trim() &&
+      isCrossAccountCodexTurnState(
+        getCodexClientSessionId(input.clientHeaders),
+        input.credentials?.connectionId
+      )
+    ) {
+      return {
+        response: errorResponse(
+          HTTP_STATUS.BAD_REQUEST,
+          "Codex session changed accounts. Replay the full input without previous_response_id."
+        ),
+        url: "",
+        headers: {},
+        transformedBody: null,
+      };
+    }
     const fingerprintedCredentials = withCodexFingerprintCredentials(
       requestInput.credentials,
       requestInput.clientHeaders,
@@ -958,6 +975,13 @@ export class CodexExecutor extends BaseExecutor {
           transformedBody: null,
         };
     }
+    return { nextInput, appServerRequired };
+  }
+
+  async execute(input: ExecuteInput) {
+    const prepared = await this.prepareCodexRequest(input);
+    if ("response" in prepared) return prepared;
+    const { nextInput, appServerRequired } = prepared;
     if (appServerRequired) {
       const refusal = codexAppServerRefusal(nextInput);
       if (refusal) return refusal;
@@ -1206,7 +1230,10 @@ export class CodexExecutor extends BaseExecutor {
             os: "windows",
             headers,
           });
-          if (closed) return;
+          if (closed) {
+            closeUpstream("client_aborted");
+            return;
+          }
           if (nextInput.signal?.aborted) {
             finishStream({ reason: "client_aborted" });
             return;
@@ -1260,7 +1287,7 @@ export class CodexExecutor extends BaseExecutor {
           };
           if (!closed) {
             await prl.captureCurrentProviderBody(url, headers, bodyString, nextInput.log);
-            ws.send(bodyString);
+            if (!closed) ws.send(bodyString);
           }
         } catch (error) {
           failController(
@@ -1503,6 +1530,15 @@ export class CodexExecutor extends BaseExecutor {
     } else {
       body.stream = true;
       normalizeCodexSummaryStreamOptions(body);
+      // Lite was consumed locally. Mirrored transport headers are not provider metadata.
+      const metadata = body.client_metadata;
+      if (metadata && typeof metadata === "object" && !Array.isArray(metadata)) {
+        body.client_metadata = Object.fromEntries(
+          Object.entries(metadata).filter(
+            ([key]) => !key.toLowerCase().startsWith("ws_request_header_")
+          )
+        );
+      }
     }
     delete body._nativeCodexPassthrough;
 

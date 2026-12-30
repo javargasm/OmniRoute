@@ -22,6 +22,7 @@ import { dispatchDirectFetch } from "./proxyFetchDirectTransport.ts";
 import { tryTlsSend, isTlsSendEligible } from "./proxyFetchTlsTransport.ts";
 import { waitForRetry } from "./sleep.ts";
 import {
+  PROXY_FETCH_SINGLE_ATTEMPT,
   getEffectiveSignal,
   getUndiciFetch,
   isDedicatedCodexImageRequest,
@@ -90,6 +91,14 @@ export async function dispatchProxyFetch(
   }
   stampOwnListenerSelfHop(input, options);
   const context = runtime.proxyContext.getStore();
+  if (
+    options[PROXY_FETCH_SINGLE_ATTEMPT] &&
+    context &&
+    typeof context === "object" &&
+    isRelayType((context as RelayConfig).type)
+  ) {
+    throw new Error("Single-attempt requests cannot use an edge relay");
+  }
   if (context === DIRECT_PROXY_CONTEXT)
     return withPayloadTraffic(runtime.originalFetch, null, deps.recordTraffic)(input, options);
   // Explicit dispatchers may not match the ambient context, so never guess their proxy identity.

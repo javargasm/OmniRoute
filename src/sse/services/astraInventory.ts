@@ -96,6 +96,7 @@ export async function selectedAstraCatalog(
       status: original.status,
       minimalClientVersion: model?.minimalClientVersion,
       efforts: model?.supportedThinkingEfforts,
+      supportsAudio: model?.discoverySource === "live" && model.supportsAudio === true,
       fast: Boolean(
         model?.serviceTiers?.some((tier) => tier.id === "priority") ||
         model?.additionalSpeedTiers?.includes("fast")

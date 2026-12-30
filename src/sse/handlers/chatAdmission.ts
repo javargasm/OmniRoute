@@ -13,6 +13,7 @@ import {
   type AdaptiveAdmissionRuntime,
 } from "@omniroute/open-sse/services/admission/runtime.ts";
 import type { PerTargetAdmissionHook } from "@omniroute/open-sse/services/admission/types.ts";
+import type { VideoAdmission } from "@/lib/astraVideo/admission";
 import type { KeyQuotaReservation } from "@/domain/keyQuota";
 import { releaseChatAdmissionAfterHandler } from "@/shared/middleware/chatAdmissionRelease";
 import type { RequestPriorityClass } from "@omniroute/open-sse/utils/requestPriority.ts";
@@ -327,7 +328,8 @@ type HandleChatImplementation = (
   preParsedBody: any,
   correlationId: string | undefined,
   admissionContext: ChatAdmissionContext,
-  lifecycleSignal?: AbortSignal | null
+  lifecycleSignal?: AbortSignal | null,
+  videoAdmission?: VideoAdmission
 ) => Promise<Response>;
 
 export type WithChatAdmissionOptions = {
@@ -347,7 +349,8 @@ export function withChatAdmission(
     clientRawRequest: any = null,
     preParsedBody: any = null,
     correlationId?: string,
-    lifecycleSignal?: AbortSignal | null
+    lifecycleSignal?: AbortSignal | null,
+    videoAdmission?: VideoAdmission
   ): Promise<Response> {
     const admissionContext = createChatAdmissionContext(
       options.getRuntime ?? getAdaptiveAdmissionRuntime
@@ -361,7 +364,8 @@ export function withChatAdmission(
           preParsedBody,
           correlationId,
           admissionContext,
-          effectiveSignal
+          effectiveSignal,
+          videoAdmission
         )
       );
       // Only a call that holds a key-quota slot gets the extra stream wrapper.

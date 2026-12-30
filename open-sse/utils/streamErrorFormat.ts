@@ -122,7 +122,7 @@ function projectResponsesFailureString(key: string, value: string): string {
   return sanitized;
 }
 
-function projectResponsesFailureUsage(value: unknown): JsonRecord | null {
+export function projectResponsesFailureUsage(value: unknown): JsonRecord | null {
   const usage = asRecord(value);
   const projected: JsonRecord = {};
   for (const key of ["input_tokens", "output_tokens", "total_tokens"] as const) {

@@ -22,6 +22,7 @@ export type ProviderCredentials = {
     status: string;
     minimalClientVersion?: string;
     efforts?: readonly string[];
+    supportsAudio?: boolean;
     fast: boolean;
     revalidate?: (id?: string) => Promise<string>;
   };

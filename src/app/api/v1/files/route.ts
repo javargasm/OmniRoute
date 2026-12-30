@@ -9,6 +9,9 @@ import {
 import { enforceApiKeyPolicy } from "@/shared/utils/apiKeyPolicy";
 import { buildErrorBody } from "@omniroute/open-sse/utils/error";
 
+import { readFileMultipart } from "./multipart";
+import { uploadFailure, videoHeaders } from "./videoResponse";
+
 export async function OPTIONS() {
   return handleCorsOptions();
 }
@@ -106,37 +109,18 @@ export async function POST(request: Request) {
   const apiKeyId = auth.apiKeyId;
 
   try {
-    const formData = await request.formData();
-    const file = formData.get("file") as File;
-    const purpose = formData.get("purpose") as string;
-    const expiresAfterAnchor = formData.get("expires_after[anchor]") as string;
-    const expiresAfterSeconds = formData.get("expires_after[seconds]") as string;
-
-    if (!file || !purpose) {
-      return NextResponse.json(
-        { error: { message: "Missing file or purpose", type: "invalid_request_error" } },
-        { status: 400, headers: CORS_HEADERS }
-      );
-    }
-
-    const MAX_FILE_BYTES = 512 * 1024 * 1024; // 512 MB
-    if (file.size > MAX_FILE_BYTES) {
-      return NextResponse.json(
-        {
-          error: {
-            message: "File exceeds maximum allowed size of 512 MB",
-            type: "invalid_request_error",
-          },
-        },
-        { status: 400, headers: CORS_HEADERS }
-      );
-    }
-
-    const bytes = file.size;
-    const filename = file.name;
-    const mimeType = file.type;
-    const content = Buffer.from(await file.arrayBuffer());
-
+    const parsed = await readFileMultipart(request, {
+      apiKey: scope.apiKey ?? policy.apiKey,
+      keyId: apiKeyId,
+      signal: request.signal,
+    });
+    if (parsed.video) return NextResponse.json(parsed.video, { headers: videoHeaders });
+    const { bytes, filename, mimeType, content } = parsed.file;
+    const {
+      purpose,
+      "expires_after[anchor]": expiresAfterAnchor,
+      "expires_after[seconds]": expiresAfterSeconds,
+    } = parsed.fields;
     let expiresAt: number | undefined;
     if (expiresAfterAnchor === "created_at" && expiresAfterSeconds) {
       const seconds = Number.parseInt(expiresAfterSeconds);
@@ -157,11 +141,7 @@ export async function POST(request: Request) {
 
     return NextResponse.json(formatFileResponse(record), { headers: CORS_HEADERS });
   } catch (error) {
-    console.error("[FILES] Upload failed:", error);
-    return NextResponse.json(
-      { error: { message: "Upload failed", type: "server_error" } },
-      { status: 500, headers: CORS_HEADERS }
-    );
+    return uploadFailure(error);
   }
 }
 

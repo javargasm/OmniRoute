@@ -1,3 +1,5 @@
+import { classifyVideoTarget } from "@/lib/astraVideo/admission";
+import { hasVideoAttachment, hasLocalVideoFile, isCodexAstra } from "@/lib/astraVideo/detect";
 import { NextResponse } from "next/server";
 import { newestChromeProfile } from "@omniroute/open-sse/utils/browserProfiles.ts";
 import {
@@ -705,18 +707,37 @@ async function refreshSelected(
   return { value: { credentials: refreshed, leaseId } };
 }
 
+function videoTransportRefusal() {
+  return {
+    error: jsonError(
+      426,
+      "responses_websocket_http_fallback",
+      "Astra video requires HTTP/SSE Responses"
+    ),
+  };
+}
+
 async function resolveCodexRequestContext(
   body: JsonRecord,
   pii: WsContext | null
 ): Promise<CodexWsFailure | CodexWsRequestContext> {
+  const responseBody = isRecord(body.response) ? body.response : {};
+  const video = hasVideoAttachment(responseBody);
   const disabled = disabledResponse();
-  if (disabled) return { error: disabled };
+  if (disabled && !video) return { error: disabled };
   const auth = await authenticateRequest(body);
   if (!auth.response.ok) return { error: auth.response };
   const authRequest = getAuthRequest(body);
   const apiKey = extractWsTokenFromRequest(authRequest);
-  const responseBody = isRecord(body.response) ? body.response : {};
   const requestedModel = await resolveWsRequestedModel(responseBody);
+  if (
+    video &&
+    (hasLocalVideoFile(responseBody) ||
+      !responseBody.model ||
+      (await classifyVideoTarget(requestedModel, "/v1/responses")) !== "other")
+  )
+    return videoTransportRefusal();
+  if (disabled) return { error: disabled };
   const transportRefusal = await httpOnlyTransportRefusal(requestedModel);
   if (transportRefusal) return { error: transportRefusal };
   const policyResult = await enforceCodexWsApiKeyPolicy(authRequest, apiKey, requestedModel);
@@ -815,7 +836,19 @@ async function resolveCodexUpstreamContext(
 ): Promise<CodexWsFailure | CodexWsUpstreamContext> {
   if ("error" in context) return context;
   const routedModel = context.decision?.targetModel ?? context.requestedModel;
+  const video = hasVideoAttachment(context.responseBody);
+  if (
+    video &&
+    routedModel !== context.requestedModel &&
+    (await classifyVideoTarget(routedModel, "/v1/responses")) !== "other"
+  )
+    return videoTransportRefusal();
   const modelInfo = await resolveCodexWsModelInfo(routedModel, getModelInfo);
+  if (
+    video &&
+    (!modelInfo.provider || !modelInfo.model || isCodexAstra(modelInfo.provider, modelInfo.model))
+  )
+    return videoTransportRefusal();
   const provider = modelInfo.provider;
   const model = modelInfo.model || context.requestedModel;
   if (provider !== "codex") {
