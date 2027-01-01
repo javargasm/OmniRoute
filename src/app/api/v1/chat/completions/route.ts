@@ -1,5 +1,8 @@
 import { z } from "zod";
+import { reserveVideo, type VideoAdmission } from "@/lib/astraVideo/admission";
+import { hasVideoAttachment } from "@/lib/astraVideo/detect";
 import { CORS_HEADERS, handleCorsOptions } from "@/shared/utils/cors";
+import { publishAdmittedVideo } from "@/sse/handlers/chat/astraIngress";
 import { handleChat, normalizeChatPrompt } from "@/sse/handlers/chat";
 import { logAdmissionRejection } from "@/sse/handlers/admissionRejectionLog";
 import { generateRequestId } from "@/shared/utils/requestId";
@@ -254,9 +257,17 @@ async function handleChatCompletionPost(request) {
     // the admission-rebuilt request: the bytes are already buffered in memory by
     // admitChatRequest(), so json() parses them directly — no clone(), no second stream read.
     let parsedBody = null;
+    let reservedVideo: VideoAdmission | null = null;
     try {
       parsedBody = await request.json().catch(() => null);
+      if (!isRecord(parsedBody)) return finishAdmission(errorResponse(400, "Invalid JSON body"));
       if (parsedBody) {
+        const reserved = await reserveVideo(request, parsedBody);
+        if (reserved instanceof Response) return finishAdmission(reserved);
+        if (reserved) {
+          parsedBody = reserved.body;
+          reservedVideo = reserved;
+        }
         // Route-level shape gate (T06) — validates the object already parsed above; it
         // never reads the request body a second time. See chatCompletionsRouteShapeSchema
         // for why this stays scoped to record-shaped bodies and deliberately permissive.
@@ -289,7 +300,7 @@ async function handleChatCompletionPost(request) {
           // every request): the cloud path already runs it once in handleChat(),
           // and a second run would consume the rate-limit window twice, apply
           // throttleDelayMs twice and check allowedModels before alias resolution.
-          if (!nativeOnly && isSelfHostedEntryConfigured()) {
+          if (!reservedVideo && !nativeOnly && isSelfHostedEntryConfigured()) {
             const keyPolicy = await enforceApiKeyPolicy(
               request,
               typeof parsedBody.model === "string" ? parsedBody.model : null,
@@ -339,7 +350,8 @@ async function handleChatCompletionPost(request) {
             request,
             model:
               typeof parsedBody?.model === "string" && parsedBody.model ? parsedBody.model : "-",
-            requestBody: parsedBody ?? null,
+            requestBody:
+              hasVideoAttachment(parsedBody) || reservedVideo ? null : (parsedBody ?? null),
             apiKeyId: null,
             apiKeyName: null,
             correlationId: resolveIncomingCorrelationId(request.headers.get("x-correlation-id")),
@@ -367,7 +379,7 @@ async function handleChatCompletionPost(request) {
         }
 
         // Resolve model alias before forwarding to handleChat
-        if (parsedBody && typeof parsedBody === "object") {
+        if (!reservedVideo && parsedBody && typeof parsedBody === "object") {
           await resolveModelAliasWithSeedFallbackOnBody(parsedBody).catch(() => {
             /* swallow — fall through with original model */
           });
@@ -383,8 +395,8 @@ async function handleChatCompletionPost(request) {
           );
         }
       }
-    } catch (error) {
-      console.error("[SECURITY] Prompt injection guard failed:", error);
+    } catch {
+      return finishAdmission(errorResponse(500, "Security check failed"));
     }
 
     // Runs before the keepalive gate so a converted request gets early bytes too.
@@ -412,6 +424,17 @@ async function handleChatCompletionPost(request) {
     );
     const reqId = callerCorrelationId ?? generateRequestId();
 
+    if (reservedVideo) {
+      const published = await publishAdmittedVideo(
+        request,
+        reservedVideo,
+        admission.lease,
+        "chat",
+        wantsStreaming,
+        reqId
+      );
+      return withCompressionHeaderEcho(published, compressionRequestHeader);
+    }
     // Bifrost Go sidecar fast-path routing check
     const relayBackend = nativeOnly ? "ts" : resolveRelayRoutingBackend();
     const bifrostConfig = nativeOnly ? null : getBifrostRoutingConfig();

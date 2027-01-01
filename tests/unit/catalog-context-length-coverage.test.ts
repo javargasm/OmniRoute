@@ -21,7 +21,7 @@ process.env.CATALOG_BUILD_TIMEOUT_MS = "120000";
 
 const core = await import("../../src/lib/db/core.ts");
 const catalog = await import("../../src/app/api/v1/models/catalog.ts");
-const { catalogMetadataLookup, withoutNonPositiveTokenLimits } =
+const { catalogMetadataLookup, finalizeCatalogResponse, withoutNonPositiveTokenLimits } =
   await import("../../src/app/api/v1/models/catalogResponse.ts");
 
 /** Permissive catalog row for assertions (no explicit any in tests/). */
@@ -83,23 +83,50 @@ test("priced chat rows report max_output_tokens for the large majority", async (
   assert.ok(share >= 0.9, `max_output_tokens share ${withOutput}/${priced.length}`);
 });
 
-test("no-think variants report the limits of the model they route to", async () => {
+test("no-think variants report the limits of the model they route to when finalized", async () => {
   const rows = await getRows();
-  const byId = new Map(rows.map((row) => [row.id, row]));
-  const variants = rows.filter(
-    (row) => isChat(row) && typeof row.id === "string" && row.id.startsWith("no-think/")
+  const baseInput = rows.find(
+    (row) =>
+      isChat(row) &&
+      typeof row.id === "string" &&
+      typeof row.owned_by === "string" &&
+      positive(row.context_length) &&
+      (typeof row.root === "string" ? !row.root.includes("/") : true)
   );
-  let compared = 0;
-  for (const variant of variants) {
-    const base = byId.get(variant.id.slice("no-think/".length));
-    if (!base) continue;
-    compared++;
-    assert.equal(variant.context_length, base.context_length, `${variant.id} context_length`);
-    if (positive(base.max_output_tokens)) {
-      assert.equal(variant.max_output_tokens, base.max_output_tokens, `${variant.id} max_output`);
-    }
+  assert.ok(baseInput, "fixture should contain a base chat row");
+  const rootId =
+    typeof baseInput.root === "string" && baseInput.root
+      ? baseInput.root
+      : String(baseInput.id).includes("/")
+        ? String(baseInput.id).slice(String(baseInput.id).indexOf("/") + 1)
+        : String(baseInput.id);
+  const baseRow = {
+    id: String(baseInput.id),
+    object: "model",
+    owned_by: String(baseInput.owned_by),
+    root: rootId,
+  };
+  const variantRow = {
+    id: `no-think/${baseRow.id}`,
+    object: "model",
+    owned_by: baseRow.owned_by,
+    root: `no-think/${rootId}`,
+  };
+  const res = await finalizeCatalogResponse(
+    new Request("http://localhost/v1/models"),
+    [baseRow, variantRow],
+    () => undefined,
+    {}
+  );
+  assert.equal(res.status, 200);
+  const body = (await res.json()) as { data: Row[] };
+  const finalizedBase = body.data.find((row) => row.id === baseRow.id);
+  const finalizedVariant = body.data.find((row) => row.id === variantRow.id);
+  assert.ok(finalizedBase && finalizedVariant);
+  assert.equal(finalizedVariant.context_length, finalizedBase.context_length);
+  if (positive(finalizedBase.max_output_tokens)) {
+    assert.equal(finalizedVariant.max_output_tokens, finalizedBase.max_output_tokens);
   }
-  assert.ok(compared > 0, "fixture should contain no-think variants with a listed base row");
 });
 
 test("catalogMetadataLookup strips only the no-think prefix", () => {

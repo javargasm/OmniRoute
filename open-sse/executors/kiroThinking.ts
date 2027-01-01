@@ -27,21 +27,26 @@ export type KiroThinkingState = {
    * complete on the next slice (e.g. `<thi`).
    */
   pendingTag: string;
+  /** Active closing tag when inside thinkingMode, e.g. "</thinking>" or "</think>". */
+  activeCloseTag?: string;
 };
 
-// A complete tag was already ruled out. Keep the longest suffix that
-// could become the target tag when the next frame arrives.
-function partialTagStart(text: string, target: string): number {
-  for (let i = Math.max(0, text.length - target.length + 1); i < text.length; i++) {
-    if (target.startsWith(text.slice(i))) return i;
-  }
-  return text.length;
-}
+export const THINKING_TAG_VARIANTS: Array<{ open: string; close: string }> = [
+  { open: "<thinking>", close: "</thinking>" },
+  { open: "<think>", close: "</think>" },
+  { open: "<reasoning>", close: "</reasoning>" },
+  { open: "<thought>", close: "</thought>" },
+  { open: "<internal_thinking>", close: "</internal_thinking>" },
+];
+
+const OPEN_TAGS = THINKING_TAG_VARIANTS.map((v) => v.open);
+const CLOSE_TAGS = THINKING_TAG_VARIANTS.map((v) => v.close);
+const MAX_TAG_LENGTH = Math.max(...[...OPEN_TAGS, ...CLOSE_TAGS].map((t) => t.length));
 
 /**
  * Stream-safe splitter. Walks one slice of upstream content at a time and
  * routes characters to either the content channel or the reasoning channel
- * based on the current `<thinking>` state.
+ * based on the current `<thinking>` state. Supports multiple tag variants.
  *
  * State is mutated on `state` so a tag split between frames (e.g. `…</think`
  * followed by `ing>foo`) is still recognised.
@@ -63,19 +68,75 @@ export function splitInlineThinking(
   state.pendingTag = "";
 
   while (text.length > 0) {
-    const target = state.thinkingMode ? "</thinking>" : "<thinking>";
-    const emit = state.thinkingMode ? onReasoning : onContent;
-    const idx = text.indexOf(target);
-    const end = idx === -1 ? partialTagStart(text, target) : idx;
-    if (end > 0) emit(text.slice(0, end));
+    if (!state.thinkingMode) {
+      // Find the earliest opening tag among all variants
+      let earliestIdx = -1;
+      let matchedVariant: (typeof THINKING_TAG_VARIANTS)[number] | null = null;
 
-    if (idx === -1) {
-      state.pendingTag = text.slice(end);
-      return;
+      for (const variant of THINKING_TAG_VARIANTS) {
+        const idx = text.indexOf(variant.open);
+        if (idx !== -1 && (earliestIdx === -1 || idx < earliestIdx)) {
+          earliestIdx = idx;
+          matchedVariant = variant;
+        }
+      }
+
+      if (earliestIdx === -1) {
+        // No full opening tag in `text`. Check for trailing partial of ANY open tag.
+        let holdFrom = text.length;
+        for (let i = Math.max(0, text.length - MAX_TAG_LENGTH); i < text.length; i++) {
+          const tail = text.slice(i);
+          if (tail.length > 0 && OPEN_TAGS.some((open) => open.startsWith(tail))) {
+            holdFrom = i;
+            break;
+          }
+        }
+        const flushable = text.slice(0, holdFrom);
+        if (flushable) {
+          onContent(flushable);
+        }
+        state.pendingTag = text.slice(holdFrom);
+        return;
+      }
+
+      // Found a complete opening tag. Flush everything before it to content,
+      // flip mode to thinking, store the expected close tag, and advance.
+      const before = text.slice(0, earliestIdx);
+      if (before) onContent(before);
+      state.thinkingMode = true;
+      state.activeCloseTag = matchedVariant?.close ?? "</thinking>";
+      text = text.slice(earliestIdx + (matchedVariant?.open.length ?? "<thinking>".length));
+    } else {
+      // Inside thinking mode: look for the closing tag.
+      // Prefer activeCloseTag, or fall back to any close tag.
+      const targetClose = state.activeCloseTag || "</thinking>";
+      const idx = text.indexOf(targetClose);
+
+      if (idx === -1) {
+        // Look for trailing partial of the closing tag
+        let holdFrom = text.length;
+        for (let i = Math.max(0, text.length - targetClose.length); i < text.length; i++) {
+          const tail = text.slice(i);
+          if (targetClose.startsWith(tail) && tail.length > 0) {
+            holdFrom = i;
+            break;
+          }
+        }
+        const flushable = text.slice(0, holdFrom);
+        if (flushable) {
+          onReasoning(flushable);
+        }
+        state.pendingTag = text.slice(holdFrom);
+        return;
+      }
+
+      // Found closing tag
+      const before = text.slice(0, idx);
+      if (before) onReasoning(before);
+      state.thinkingMode = false;
+      delete state.activeCloseTag;
+      text = text.slice(idx + targetClose.length);
     }
-
-    state.thinkingMode = !state.thinkingMode;
-    text = text.slice(idx + target.length);
   }
 }
 

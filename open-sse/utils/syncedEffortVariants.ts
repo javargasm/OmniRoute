@@ -33,6 +33,7 @@ import { getCodexWireEfforts } from "@/shared/reasoning/codexEfforts.ts";
 import { CANONICAL_EFFORT_VALUES } from "@/shared/reasoning/effortStandardization.ts";
 import { canonicalEffortSuffixStem } from "@/shared/reasoning/effortSuffixedId.ts";
 import { isDevinLiteralModelIdProvider } from "./devinLiteralModelIds.ts";
+import { formatClaudeEffortLabel } from "./claudeEffortVariants.ts";
 
 // Re-exported so other open-sse modules reuse the canonical efforts without a new open-sse -> src edge.
 export { CANONICAL_EFFORT_VALUES };
@@ -112,6 +113,7 @@ export function shouldExposeSyncedEffortVariants(
   } else if (endsWithKnownEffortToken(id)) {
     return false;
   }
+  if (id.endsWith("-thinking") || id.includes("-thinking-")) return false;
   return extractEffortTiers(model).length > 0;
 }
 
@@ -155,6 +157,9 @@ export function appendSyncedEffortVariants<T extends CatalogModelEntry>(models: 
         ...model,
         id: variantId,
         root: `${baseRoot}-${tier}`,
+        ...(typeof model.name === "string" && model.name
+          ? { name: `${model.name} (${formatClaudeEffortLabel(tier)})` }
+          : {}),
         ...codexVariantOverrides(model, tier),
       });
     }

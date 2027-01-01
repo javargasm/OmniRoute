@@ -4,6 +4,13 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import {
+  APP_SERVER_PSD,
+  makeExecuteInput,
+  makeFakeSocket,
+  fakeTransport,
+} from "./_helpers/codexAppServerFakes.ts";
+
 const dir = mkdtempSync(join(tmpdir(), "codex-media-"));
 process.env.DATA_DIR = dir;
 await import("../_helpers/offlineCatalogDiscovery.ts");
@@ -126,9 +133,7 @@ test("unpinned audio is native once every active Codex account declares it", asy
   assert.equal(bridgeSeesNativeAudio(), true);
 });
 
-// The app-server transport refuses inline audio (codex.ts), so a Codex account on it
-// never counts as native audio, even when its live catalog declares it (#23657 review).
-test("a Codex account on the app-server transport never counts as native audio", async () => {
+test("Astra remains unavailable on app-server even when discovery declares audio", async () => {
   const { c, d } = await onlyTheseCodexAccounts();
   await updateProviderConnection(d.id, { providerSpecificData: { codexTransport: "app-server" } });
   await syncCodex(d.id, modalities);
@@ -141,4 +146,91 @@ test("a Codex account on the app-server transport never counts as native audio",
     );
   assert.deepEqual(pinnedFailures(d.id), ["audio"]);
   assert.deepEqual(pinnedFailures(c.id), []);
+});
+
+test("app-server audio follows non-Astra discovery on the selected account", async () => {
+  const { c, d } = await onlyTheseCodexAccounts();
+  await updateProviderConnection(d.id, { providerSpecificData: { codexTransport: "app-server" } });
+  const model = "gpt-5.5";
+  const supports = (connectionId: string) =>
+    getResolvedModelCapabilities(`cx/${model}`, { connectionId }).supportsAudio;
+  const sync = (input_modalities: string[]) =>
+    persistDiscoveredModels("codex", d.id, parse({ models: [{ slug: model, input_modalities }] }));
+  await sync(modalities);
+  assert.equal(supports(d.id), true);
+  assert.notEqual(supports(c.id), true);
+  await sync(["text"]);
+  assert.notEqual(supports(d.id), true);
+});
+
+test("turn/start preserves text, audio, image and authorized file order on a pinned connection", async () => {
+  const { CodexAppServerExecutor } = await import("../../open-sse/executors/codex-app-server.ts");
+  const account = await connectCodex("app-server");
+  await updateProviderConnection(account.id, { providerSpecificData: { ...APP_SERVER_PSD } });
+  await persistDiscoveredModels(
+    "codex",
+    account.id,
+    parse({ models: [{ slug: "gpt-5.5", input_modalities: modalities }] })
+  );
+  const ctrl = makeFakeSocket();
+  const { fn, calls } = fakeTransport(ctrl);
+  const send = ctrl.socket.send;
+  ctrl.socket.send = (data: string) => {
+    send(data);
+    const { id, method } = JSON.parse(data);
+    if (id == null) return;
+    queueMicrotask(() => {
+      ctrl.emit({
+        jsonrpc: "2.0",
+        id,
+        result: method === "thread/start" ? { threadId: "thread-1" } : {},
+      });
+      if (method === "turn/start")
+        ctrl.emit({ jsonrpc: "2.0", method: "turn/completed", params: { turn: {} } });
+    });
+  };
+  const image = "data:image/png;base64,iVBORw0KGgo=";
+  const input = makeExecuteInput({
+    credentials: { connectionId: account.id, providerSpecificData: { ...APP_SERVER_PSD } },
+    body: {
+      input: [
+        {
+          role: "user",
+          content: [
+            { type: "input_text", text: "before" },
+            inlineAudio,
+            { type: "input_image", image_url: image, detail: "high" },
+            { type: "input_audio", file_id: "file-owned" },
+            { type: "input_text", text: "after" },
+          ],
+        },
+      ],
+    },
+  });
+  const denied = await new CodexAppServerExecutor({ websocketFn: fn }).execute(input);
+  assert.equal(("response" in denied ? denied.response : denied).status, 400);
+  const error = await new CodexAppServerExecutor({ websocketFn: fn }, "codex", () => {
+    throw new Error("private");
+  }).execute(input);
+  const failure = "response" in error ? error.response : error;
+  assert.equal(failure.status, 503);
+  assert.doesNotMatch(await failure.text(), /private/);
+  assert.equal(calls.length, 0);
+  const executor = new CodexAppServerExecutor(
+    { websocketFn: fn },
+    "codex",
+    (request, id, fileId) => request === input && id === account.id && fileId === "file-owned"
+  );
+  const result = await executor.execute(input);
+  const response = "response" in result ? result.response : result;
+  assert.equal(response.status, 200);
+  await response.text();
+  const frame = ctrl.sent.find((frame) => frame.method === "turn/start");
+  assert.deepEqual((frame?.params as { input: unknown }).input, [
+    { type: "text", text: "before", text_elements: [] },
+    { type: "audio", url: inlineAudio.audio_url },
+    { type: "image", url: image, detail: "high" },
+    { type: "audio", fileId: "file-owned" },
+    { type: "text", text: "after", text_elements: [] },
+  ]);
 });

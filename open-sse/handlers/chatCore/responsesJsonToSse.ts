@@ -7,6 +7,7 @@
  */
 import { createResponsesApiTransformStream } from "../../transformer/responsesTransformer.ts";
 import { synthesizeOpenAiSseFromJson } from "../../utils/jsonToSse.ts";
+import { normalizeResponsesUsageDetailCounters } from "../../utils/responsesStreamHelpers.ts";
 import { buildNonStreamingJsonResponse } from "./nonStreamingJsonResponse.ts";
 import { isResponsesObject, synthesizeResponsesSseFromObject } from "./responsesObjectToSse.ts";
 
@@ -151,6 +152,19 @@ export function maybeWrapForcedNonStreamingResponsesJson(args: {
 }): Response {
   const { clientRequestedResponsesStream, body, headers, toolSchemas } = args;
   if (!clientRequestedResponsesStream || !body || typeof body !== "object" || Array.isArray(body)) {
+    // Strict Responses clients require cached_tokens even when accounting discarded it.
+    if (
+      isResponsesObject(body) &&
+      body.usage &&
+      typeof body.usage === "object" &&
+      !Array.isArray(body.usage)
+    ) {
+      const current = body.usage as Record<string, unknown>;
+      const usage = { ...current };
+      if (normalizeResponsesUsageDetailCounters(current, usage)) {
+        return buildNonStreamingJsonResponse({ ...body, usage }, headers);
+      }
+    }
     return buildNonStreamingJsonResponse(body, headers);
   }
   const message = body as Record<string, unknown>;

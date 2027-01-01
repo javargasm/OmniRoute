@@ -30,6 +30,8 @@ export const PROXY_FETCH_NO_REPLAY = Symbol.for("omniroute.proxyFetch.noReplay")
  * caller-owned deadline; requests without it keep the shared defaults.
  */
 export const PROXY_FETCH_RESPONSE_TIMEOUT_MS = Symbol.for("omniroute.proxyFetch.responseTimeoutMs");
+/** Committed bytes: forbid even pre-connect retries, TLS fallback and relay forwarding. */
+export const PROXY_FETCH_SINGLE_ATTEMPT = Symbol.for("omniroute.proxyFetch.singleAttempt");
 
 // Classify once, before the direct-context shortcut or the relay URL rewrite.
 export const MINIMAX_H3 = Symbol("minimaxH3");
@@ -37,6 +39,7 @@ export const MINIMAX_H3_TIMEOUT_MS = 610_000;
 const H3_ORIGINS = new Set(["https://api.minimax.cn", "https://api.minimax.io"]);
 const H3_PATHS = new Set(["/v1/images/generations", "/v1/images/edits"]);
 export type FetchWithDispatcherOptions = RequestInit & {
+  [PROXY_FETCH_SINGLE_ATTEMPT]?: boolean;
   dispatcher?: unknown;
   connectGuard?: ConnectGuardMode;
   duplex?: "half";
@@ -408,6 +411,7 @@ export function requestHasNonReplayableBody(
   input: RequestInfo | URL,
   options: FetchWithDispatcherOptions
 ): boolean {
+  if (options[PROXY_FETCH_SINGLE_ATTEMPT]) return true;
   if (isStreamLikeBody(options.body as unknown)) return true;
   if (typeof Request !== "undefined" && input instanceof Request) {
     if (input.bodyUsed) return true;
@@ -440,7 +444,7 @@ export function isTlsRequestEligible(
   options: FetchWithDispatcherOptions
 ): boolean {
   if (typeof Request !== "undefined" && input instanceof Request) return false;
-  if (!isWreqBodySupported(options.body)) return false;
+  if (options[PROXY_FETCH_SINGLE_ATTEMPT] || !isWreqBodySupported(options.body)) return false;
   return Object.keys(options).every((key) => TLS_ALLOWED_OPTION_KEYS[key] === true);
 }
 

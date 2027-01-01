@@ -17,6 +17,12 @@ import {
   dynamicToolWireName,
   type DynamicToolCallLike,
 } from "./codex/appServerEvents.ts";
+import {
+  prepareAppServerMedia,
+  type AudioFileAuthorizer,
+  type CodexUserInput,
+  type MediaResult,
+} from "./codex/appServerMedia.ts";
 import { splitCodexReasoningSuffix } from "./codex/reasoningSuffix.ts";
 import {
   PERSISTENT_DEADLINE_SUPPORTED,
@@ -38,109 +44,6 @@ const SSE_HEADERS = {
   Connection: "keep-alive",
   "Content-Type": "text/event-stream; charset=utf-8",
 };
-
-/** A single text UserInput as accepted by turn/start (text_elements is required). */
-interface CodexTextUserInput {
-  type: "text";
-  text: string;
-  text_elements: [];
-}
-
-/** An image UserInput as accepted by turn/start: a data: URI or remote URL. */
-interface CodexImageUserInput {
-  type: "image";
-  url: string;
-  detail?: CodexImageDetail;
-}
-
-type CodexUserInput = CodexTextUserInput | CodexImageUserInput;
-
-const CODEX_IMAGE_DETAILS = ["auto", "low", "high", "original"] as const;
-type CodexImageDetail = (typeof CODEX_IMAGE_DETAILS)[number];
-
-/**
- * Flatten an OpenAI Responses request body into the plain prompt text the
- * app-server turn expects. The body's `input` is a string, a single message item,
- * or an array of message items with `content` parts; we concatenate the user-facing
- * text. Image parts are collected separately by `extractPromptImages`; tool parts are
- * replayed through `thread/inject_items`.
- */
-export function extractPromptText(body: unknown): string {
-  if (!body || typeof body !== "object") return "";
-  const input = (body as Record<string, unknown>).input;
-  if (typeof input === "string") return input;
-  if (input == null) return "";
-  const items = Array.isArray(input) ? input : [input];
-  const chunks: string[] = [];
-  for (const item of items) {
-    collectText(item, chunks);
-  }
-  return chunks.join("\n").trim();
-}
-
-function collectText(item: unknown, out: string[]): void {
-  if (typeof item === "string") {
-    if (item.length > 0) out.push(item);
-    return;
-  }
-  if (!item || typeof item !== "object") return;
-  const rec = item as Record<string, unknown>;
-  if (typeof rec.text === "string" && rec.text.length > 0) {
-    out.push(rec.text);
-    return;
-  }
-  const content = rec.content;
-  if (typeof content === "string") {
-    if (content.length > 0) out.push(content);
-    return;
-  }
-  if (Array.isArray(content)) {
-    for (const part of content) {
-      if (part && typeof part === "object") {
-        const text = (part as Record<string, unknown>).text;
-        if (typeof text === "string" && text.length > 0) out.push(text);
-      } else if (typeof part === "string" && part.length > 0) {
-        out.push(part);
-      }
-    }
-  }
-}
-
-/** Convert one content part to an image input, or null when it is not a usable `input_image`. */
-function toImageInput(part: unknown): CodexImageUserInput | null {
-  const rec = asRecord(part);
-  if (!rec || rec.type !== "input_image") return null;
-  const raw = rec.image_url;
-  const url = typeof raw === "string" ? raw : asRecord(raw)?.url;
-  if (typeof url !== "string" || url.length === 0) return null;
-  const image: CodexImageUserInput = { type: "image", url };
-  const detail = rec.detail ?? asRecord(raw)?.detail;
-  if (CODEX_IMAGE_DETAILS.includes(detail as CodexImageDetail)) {
-    image.detail = detail as CodexImageDetail;
-  }
-  return image;
-}
-
-/** The `content` parts of one message item; empty when it carries none. */
-function contentParts(item: unknown): unknown[] {
-  const content = asRecord(item)?.content;
-  return Array.isArray(content) ? content : [];
-}
-
-/**
- * Collect the `input_image` parts of a Responses body as app-server image inputs,
- * oldest first, so a vision turn does not silently reach codex as text only (#21963).
- * `image_url` is a string on the Responses wire; the `{ url }` object form is accepted too.
- */
-export function extractPromptImages(body: unknown): CodexImageUserInput[] {
-  const input = asRecord(body)?.input;
-  if (input == null || typeof input === "string") return [];
-  const items = Array.isArray(input) ? input : [input];
-  return items
-    .flatMap(contentParts)
-    .map(toImageInput)
-    .filter((image): image is CodexImageUserInput => image !== null);
-}
 
 /** Optional reasoning effort carried on the Responses body (`reasoning.effort` or `reasoning_effort`). */
 function extractEffort(body: unknown): string | undefined {
@@ -410,7 +313,11 @@ export class CodexAppServerExecutor extends BaseExecutor {
    *   the real provider. Falls back to PROVIDERS.codex when the sibling registry
    *   entry is not present (defensive; both share the codex backend).
    */
-  constructor(clientOptions: CodexAppServerClientOptions = {}, providerId = "codex") {
+  constructor(
+    clientOptions: CodexAppServerClientOptions = {},
+    providerId = "codex",
+    private readonly authorizeAudioFile?: AudioFileAuthorizer
+  ) {
     super(providerId, PROVIDERS[providerId] ?? PROVIDERS.codex);
     this.clientOptions = clientOptions;
   }
@@ -430,10 +337,12 @@ export class CodexAppServerExecutor extends BaseExecutor {
     // opted in — see resolveThreadStartPolicy.
     const policy = resolveThreadStartPolicy(config, psd);
 
-    const promptText = extractPromptText(input.body);
-    const promptImages = extractPromptImages(input.body);
-    const replayItems = extractReplayItems(input.body);
     const { baseModel, effort: suffixEffort } = splitCodexReasoningSuffix(input.model);
+    const media = await prepareAppServerMedia(input, baseModel, this.authorizeAudioFile);
+    if (media.kind !== "ready") {
+      return { response: mediaErrorResponse(media.kind), url: config.url };
+    }
+    const replayItems = extractReplayItems(input.body);
     const preflight = await preflightAppServerPersistentTurn({
       body: input.body,
       baseModel,
@@ -500,9 +409,7 @@ export class CodexAppServerExecutor extends BaseExecutor {
         await injectThreadItems(client, threadId, input, replayItems);
         if (state.terminated) return null;
 
-        const turnInput: CodexUserInput[] = replayItems
-          ? []
-          : [{ type: "text", text: promptText, text_elements: [] }, ...promptImages];
+        const turnInput = replayItems ? [] : media.prompt;
         const startedBgResult = await startAndMaybeHandoffTurn({
           client,
           config,
@@ -902,6 +809,30 @@ function nonStreamFailureResponse(collected: AdapterEvent[]): Response | null {
     if (event.status === 429) return canonicalErrorResponse(429, event.message);
   }
   return null;
+}
+
+function mediaErrorResponse(kind: Exclude<MediaResult["kind"], "ready">): Response {
+  switch (kind) {
+    case "format":
+      return errorResponse(
+        400,
+        "Invalid or unsupported Codex app-server audio, image or video input. Use inline data URLs.",
+        "codex_invalid_media"
+      );
+    case "authorization":
+    case "capability":
+      return errorResponse(
+        400,
+        "Audio input is not authorized for this Codex app-server model and connection.",
+        "codex_audio_unavailable"
+      );
+    case "check_failed":
+      return errorResponse(
+        503,
+        "Could not verify Codex app-server audio access.",
+        "codex_audio_check_failed"
+      );
+  }
 }
 
 function errorResponse(status: number, message: string, code: string): Response {

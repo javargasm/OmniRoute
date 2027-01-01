@@ -23,6 +23,7 @@ import { dispatchDirectFetch } from "./proxyFetchDirectTransport.ts";
 import { tryTlsSend, isTlsSendEligible } from "./proxyFetchTlsTransport.ts";
 import { waitForRetry } from "./sleep.ts";
 import {
+  PROXY_FETCH_SINGLE_ATTEMPT,
   getEffectiveSignal,
   getResponseTimeoutOverrideMs,
   getUndiciFetch,
@@ -95,6 +96,14 @@ export async function dispatchProxyFetch(
   }
   stampOwnListenerSelfHop(input, options);
   const context = runtime.proxyContext.getStore();
+  if (
+    options[PROXY_FETCH_SINGLE_ATTEMPT] &&
+    context &&
+    typeof context === "object" &&
+    isRelayType((context as RelayConfig).type)
+  ) {
+    throw new Error("Single-attempt requests cannot use an edge relay");
+  }
   const target = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
   const h3 = minimaxH3RequestOptions(input, target, options);
   if (h3) {

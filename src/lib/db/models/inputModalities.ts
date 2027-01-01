@@ -1,3 +1,4 @@
+import { isAstraSlug } from "@omniroute/open-sse/config/gpt62Models.ts";
 import { ALIAS_TO_PROVIDER_ID } from "@omniroute/open-sse/services/providerAlias.ts";
 import { getDbInstance } from "../core";
 import { getModelCatalogCacheVersion } from "../cacheInvalidation";
@@ -50,13 +51,10 @@ function activeCodexConnectionIds(needed: boolean): Set<string> {
   return new Set(rows.map((row) => row.id));
 }
 
-/**
- * The app-server transport refuses inline audio (codex.ts), so a Codex account on it never
- * counts as audio-capable, whatever its catalog declares (#23657 review). Switching transport
- * is a connection update, which bumps the catalog version.
- */
-function dropAppServerCodexAccounts(codexAudio: Map<string, Set<string>>): void {
-  if (codexAudio.size === 0) return;
+/** Astra still requires OAuth Responses even when its catalog advertises audio. */
+function excludeAppServerAstra(codexAudio: Map<string, Set<string>>): void {
+  const blocked = [...codexAudio].filter(([model]) => isAstraSlug(model));
+  if (!blocked.length) return;
   const rows = getDbInstance()
     .prepare(
       `SELECT id FROM provider_connections WHERE provider = 'codex'
@@ -65,7 +63,7 @@ function dropAppServerCodexAccounts(codexAudio: Map<string, Set<string>>): void 
     )
     .all() as Array<{ id: string }>;
   for (const { id } of rows) {
-    for (const ids of codexAudio.values()) ids.delete(id);
+    for (const [, ids] of blocked) ids.delete(id);
   }
 }
 
@@ -102,7 +100,7 @@ export function listInputModalities(): InputModalityMap {
       addUnderSiblingProvider(add, key, provider, model.id, model.supportedInputTypes);
     }
   }
-  dropAppServerCodexAccounts(codexAudio);
+  excludeAppServerAstra(codexAudio);
   const codexActive = activeCodexConnectionIds(codexAudio.size > 0);
   return Object.assign(values, { codexAudio, codexActive });
 }

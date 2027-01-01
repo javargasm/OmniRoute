@@ -54,13 +54,18 @@ test("Claude Fable 5.2 is registered only on verified launch surfaces", () => {
     assert.equal(ids.has(MODEL_ID), false, `${providerId} availability is not verified`);
   }
 
-  for (const providerId of ["cursor", "cursor-api", "devin-cli", "devin-desktop", "claude-web"]) {
+  for (const providerId of ["cursor", "cursor-api", "devin-cli", "devin-desktop"]) {
     assert.equal(
       getModelsByProviderId(providerId).some((entry) => entry.id.startsWith(MODEL_ID)),
       false,
       `${providerId} availability is not verified`
     );
   }
+  assert.equal(
+    getModelsByProviderId("claude-web").some((entry) => entry.id === MODEL_ID),
+    false,
+    "claude-web lists only verified 2026-12-07 claude.ai picker models"
+  );
 
   assert.ok(
     getStaticModelsForProvider("claude")?.some((entry) => entry.id === MODEL_ID),

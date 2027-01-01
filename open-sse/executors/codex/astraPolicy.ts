@@ -104,8 +104,14 @@ function checkEffort(
     defaults,
     getForcedReasoningEffort(credentials)
   );
-  const effort = record(preview.reasoning).effort;
-  if (effort === "disabled" && isCliPersistentTurn(input, metadata, levels)) return null;
+  const rawEffort = record(preview.reasoning).effort;
+  if (rawEffort === "disabled" && isCliPersistentTurn(input, metadata, levels)) return null;
+  // BaseExecutor.sanitizeReasoningEffortForProvider (GPT6_REJECTS_NONE_PATTERN /
+  // GPT6_REJECTS_MINIMAL_PATTERN) clamps `none` and `minimal` to `low` for gpt-6.3-astra
+  // before dispatch. Mirror that floor here so preflight does not 400 requests that will
+  // be clamped to an offered fixed level.
+  const effort =
+    (rawEffort === "none" || rawEffort === "minimal") && levels.includes("low") ? "low" : rawEffort;
   if (
     effort !== undefined &&
     !GPT_6_3_ASTRA_EFFORTS.some((value) => value === effort && levels.includes(value))

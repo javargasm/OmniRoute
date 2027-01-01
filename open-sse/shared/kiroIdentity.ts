@@ -1,35 +1,24 @@
-import { opaqueTokenFingerprint } from "../utils/opaqueTokenFingerprint.ts";
+import { getKiroAmzUserAgent, getKiroUserAgent } from "../config/providerHeaderProfiles.ts";
 
-/**
- * Kiro client identity: the one place that decides which Kiro IDE OmniRoute presents itself
- * as. Every Kiro request (inference, model catalog, usage, profile discovery, OAuth, the
- * API-key import probe) builds its User-Agent here, so a Kiro version-floor bump is a one-line
- * change, or `KIRO_IDE_VERSION` in the environment without a release.
- *
- * Kiro's version gate (since 2026-11-09, kirodotdev/Kiro#11335) reads the User-Agent only and
- * answers "This version of Kiro is no longer supported" (403 until 2026-11-12, 400 since).
- */
-
-/** Kiro IDE release OmniRoute identifies as. Bump when Kiro raises its floor. */
+/** Kiro IDE release pin kept for Kiro version-gate override/hint utilities (#19607). */
 export const KIRO_IDE_VERSION_PIN = "1.7.25";
 
 /** Message Kiro answers to a client below its version floor. */
 export const KIRO_VERSION_GATE_TEXT = "This version of Kiro is no longer supported";
 
-const KIRO_SDK_VERSION = "1.0.0";
-const KIRO_SDK_CLIENTS = { runtime: "N,E", streaming: "E" } as const;
+const KIRO_SDK_APIS = {
+  runtime: "codewhispererruntime",
+  streaming: "codewhispererstreaming",
+} as const;
+
 const DOTTED_TRIPLE = /^\d+\.\d+\.\d+$/;
 const KIRO_IDE_TAG = /KiroIDE-(\d+\.\d+\.\d+)/;
 
 type KiroIdentityCredentials = {
   apiKey?: string;
-  accessToken?: string | null;
+  accessToken?: string;
   providerSpecificData?: Record<string, unknown>;
 };
-
-function nonEmptyString(value: unknown): string | undefined {
-  return typeof value === "string" ? value.trim() || undefined : undefined;
-}
 
 function compareTriples(left: string, right: string): number {
   const l = left.split(".").map(Number);
@@ -41,9 +30,8 @@ function compareTriples(left: string, right: string): number {
 }
 
 /**
- * The Kiro IDE version to advertise. `KIRO_IDE_VERSION` wins only when it is a dotted triple
- * newer than the pin: Kiro only ever raises its floor, so an older value is a stale `.env`
- * entry that would pin a rejected identity. Read on every call, so a restart is enough.
+ * The Kiro IDE version override when `KIRO_IDE_VERSION` is set to a dotted triple newer
+ * than the pin. Read on every call, so a restart is enough.
  */
 export function getKiroIdeVersion(): string {
   const raw = process.env.KIRO_IDE_VERSION?.trim();
@@ -53,27 +41,20 @@ export function getKiroIdeVersion(): string {
   return KIRO_IDE_VERSION_PIN;
 }
 
-/** Use the catalog's stable account identifier across Kiro requests. */
+/**
+ * Kiro wire identity for every Kiro endpoint. This deployment pins the Kiro CLI identity
+ * (management/runtime.kiro.dev, origin=KIRO_CLI), so inference, catalog, quota, profile
+ * discovery and key validation all advertise the same client instead of mixing it with
+ * the Kiro IDE identity. The identity is per installation, not per credential.
+ */
 export function buildKiroIdentityHeaders(
-  { apiKey, accessToken, providerSpecificData }: KiroIdentityCredentials,
-  client: keyof typeof KIRO_SDK_CLIENTS = "runtime"
+  _credentials: KiroIdentityCredentials,
+  client: keyof typeof KIRO_SDK_APIS = "runtime"
 ): Record<string, string> {
-  // Imported API keys can be stored as accessToken and acquire a profile later.
-  const key = apiKey || (providerSpecificData?.authMethod === "api_key" ? accessToken : null);
-  const seed =
-    nonEmptyString(key) ||
-    nonEmptyString(providerSpecificData?.clientId) ||
-    nonEmptyString(providerSpecificData?.profileArn) ||
-    nonEmptyString(accessToken) ||
-    "kiro-anonymous";
-  const machineId = opaqueTokenFingerprint(seed);
-  const identity = `KiroIDE-${getKiroIdeVersion()}-${machineId}`;
-  const sdk = `aws-sdk-js/${KIRO_SDK_VERSION}`;
+  const api = KIRO_SDK_APIS[client];
   return {
-    "User-Agent":
-      `${sdk} ua/2.1 os/windows#10.0.26200 lang/js md/nodejs#22.21.1 ` +
-      `api/codewhisperer${client}#${KIRO_SDK_VERSION} m/${KIRO_SDK_CLIENTS[client]} ${identity}`,
-    "x-amz-user-agent": `${sdk} ${identity}`,
+    "User-Agent": getKiroUserAgent(api),
+    "X-Amz-User-Agent": getKiroAmzUserAgent(api),
   };
 }
 
@@ -84,9 +65,7 @@ export function kiroUserAgentIdeVersion(userAgent: unknown): string | null {
 
 /**
  * A `<PROVIDER>_USER_AGENT` override for Kiro, or null when it must not be used. Honored only
- * when it carries a `KiroIDE-<version>` newer than the pin. `.env.example` shipped
- * `KIRO_USER_AGENT` uncommented (`kiro-ide/1.0.0`), so existing `.env` files carry identities
- * the version gate rejects.
+ * when it carries a `KiroIDE-<version>` newer than the pin.
  */
 export function resolveKiroUserAgentOverride(envValue: string | undefined): string | null {
   const ua = envValue?.trim();

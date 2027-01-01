@@ -119,11 +119,6 @@
       "count": 2
     }
   },
-  "open-sse/executors/kiro/eventstream.ts": {
-    "@typescript-eslint/no-unused-vars": {
-      "count": 1
-    }
-  },
   "open-sse/executors/muse-spark-web.ts": {
     "@typescript-eslint/no-unused-vars": {
       "count": 2
@@ -520,7 +515,7 @@
   },
   "open-sse/translator/request/openai-to-kiro.ts": {
     "@typescript-eslint/no-unused-vars": {
-      "count": 2
+      "count": 1
     }
   },
   "open-sse/translator/response/cursor-to-openai.ts": {
@@ -823,11 +818,6 @@
       "count": 4
     }
   },
-  "src/app/api/oauth/kiro/auto-import/route.ts": {
-    "@typescript-eslint/no-unused-vars": {
-      "count": 1
-    }
-  },
   "src/app/api/providers/[id]/models/route.ts": {
     "@typescript-eslint/no-unused-vars": {
       "count": 9
@@ -1050,11 +1040,6 @@
   },
   "src/lib/db/comboForecast.ts": {
     "no-restricted-syntax": {
-      "count": 1
-    }
-  },
-  "src/lib/db/compression.ts": {
-    "@typescript-eslint/no-unused-vars": {
       "count": 1
     }
   },

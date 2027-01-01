@@ -182,6 +182,7 @@ test("omp-settings POST: writes models.yml with the env-var NAME, never a litera
   } finally {
     agentDb.close();
   }
+
   assert.ok(
     content.includes("openai-models-list"),
     "models.yml must use openai-models-list discovery"

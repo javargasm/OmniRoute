@@ -230,10 +230,21 @@ function applyModelEfforts(entry: CodexCatalogEntry, source: CatalogListEntry | 
 
 function applyAstraEfforts(entry: CodexCatalogEntry, source: CatalogListEntry | null) {
   const tiers = source?.capabilities?.effort_tiers;
+  const live = source ? readCodexReasoningMetadata(source) : {};
+  const offered = Array.isArray(source?.supported_reasoning_levels)
+    ? (live.supportedThinkingEfforts ?? [])
+    : undefined;
   const advertised = readCodexReasoningMetadata(entry).supportedThinkingEfforts ?? [];
   const allowed = getCodexWireEfforts(advertised, GPT_6_3_ASTRA).filter(
-    (tier) => !Array.isArray(tiers) || tiers.includes(tier)
+    (tier) =>
+      (!offered || offered.includes(tier)) && (!Array.isArray(tiers) || tiers.includes(tier))
   );
+  const preferred = live.defaultThinkingEffort ?? entry.default_reasoning_level;
+  if (typeof preferred === "string" && allowed.includes(preferred)) {
+    entry.default_reasoning_level = preferred;
+  } else {
+    delete entry.default_reasoning_level;
+  }
   if (Array.isArray(entry.supported_reasoning_levels)) {
     entry.supported_reasoning_levels = entry.supported_reasoning_levels.filter((level) =>
       allowed.includes(typeof level === "string" ? level : level?.effort)
@@ -247,10 +258,15 @@ function applyAstraSpeed(entry: CodexCatalogEntry, source: CatalogListEntry | nu
       source.additional_speed_tiers.includes("fast")) ||
     (Array.isArray(source?.service_tiers) &&
       source.service_tiers.some((tier) => tier?.id === "priority"));
-  if (!fast) {
-    entry.service_tiers = [];
-    entry.additional_speed_tiers = [];
-  }
+  entry.service_tiers =
+    fast && Array.isArray(entry.service_tiers)
+      ? entry.service_tiers.filter((tier) => tier?.id === "priority")
+      : [];
+  entry.additional_speed_tiers =
+    fast && Array.isArray(entry.additional_speed_tiers)
+      ? entry.additional_speed_tiers.filter((tier) => tier === "fast")
+      : [];
+  if (!fast || entry.default_service_tier !== "priority") delete entry.default_service_tier;
 }
 
 function applyAstraContext(
@@ -389,6 +405,8 @@ type CatalogListEntry = {
   context_length?: unknown;
   context_window?: unknown;
   max_context_window?: unknown;
+  supported_reasoning_levels?: unknown;
+  default_reasoning_level?: unknown;
   capabilities?: { effort_tiers?: unknown };
   /** Optional metadata, applied only with OMNIROUTE_CODEX_CATALOG_METADATA on. */
   input_modalities?: unknown;

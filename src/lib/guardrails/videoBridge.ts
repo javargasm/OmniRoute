@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 
+import { hasVideoAttachment, isCodexAstra } from "@/lib/astraVideo/detect";
 import { getSettings as defaultGetSettings } from "@/lib/db/settings";
 import { getResolvedModelCapabilities } from "@/lib/modelCapabilities";
 import {
@@ -194,6 +195,11 @@ export class VideoBridgeGuardrail extends BaseGuardrail {
     const model = context.model || body.model;
     if (!model) return { block: false };
 
+    const [prefix, slug] = model.includes("/")
+      ? model.split("/", 2)
+      : [context.provider ?? "codex", model];
+    if (isCodexAstra(prefix, slug) && hasVideoAttachment(body))
+      return { block: true, message: "Astra video requires private admission" };
     const getSettings = this.deps.getSettings ?? defaultGetSettings;
     let persisted: Record<string, unknown> = {};
     try {

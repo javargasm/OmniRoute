@@ -68,6 +68,14 @@ export const KIRO_PROFILE_REGIONS = ["us-east-1", "eu-central-1"] as const;
  * this request"; codewhisperer.us-east-1 is the host that serves them (#19748). Kiro's version
  * gate (#19607) checks the User-Agent, not the host, so this host passes it too.
  */
+export const DEFAULT_PROFILE_ARN =
+  "arn:aws:codewhisperer:us-east-1:638616132270:profile/AAAACCCCXXXX";
+export const BUILDER_ID_PROFILE_ARN = DEFAULT_PROFILE_ARN;
+
+export function kiroRuntimeEndpoint(region: string = "us-east-1"): string {
+  return `https://runtime.${region}.kiro.dev`;
+}
+
 export function kiroRuntimeHost(region: string): string {
   return region === "us-east-1"
     ? "https://codewhisperer.us-east-1.amazonaws.com"

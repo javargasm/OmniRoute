@@ -52,6 +52,8 @@ export interface QuotaCacheEntry {
   completeAt?: number;
   /** When the background refresh last got no usable reading; `fetchedAt` stays unchanged. */
   checkedAt?: number;
+  /** Epoch ms when live Claude OAuth response headers reported an active exhausted window. */
+  claudeHeaderExhaustedAt?: number;
 }
 
 // #14359 — a park is trusted at most EXHAUSTED_MAX_PARK_MS past its observation; a far weekly-window reset must not block for days.

@@ -42,6 +42,12 @@ import { getLearnedReasoningEffortForModel } from "@omniroute/open-sse/services/
 import { REGISTRY } from "@omniroute/open-sse/config/providerRegistry.ts";
 import { splitGpt62ReasoningSelector } from "@omniroute/open-sse/config/gpt62Models.ts";
 import {
+  splitClaudeEffortSuffix,
+  supportsClaudeMaxEffort,
+  supportsXHighEffort,
+} from "@omniroute/open-sse/config/providerModels.ts";
+import { isKnownClaudeEffortBaseModel } from "@omniroute/open-sse/utils/claudeEffortVariants.ts";
+import {
   ANTIGRAVITY_MODEL_ALIASES,
   getAntigravityOffCatalogLiveIds,
 } from "@omniroute/open-sse/config/antigravityModelAliases.ts";
@@ -253,17 +259,29 @@ export function resolveSyncedModelIdAndEffort(
   modelId: string,
   syncedModels: unknown
 ): { modelId: string; effort: string | null } {
+  const directMatch = findSyncedModelMeta(syncedModels, modelId);
+  // Synthetic Codex effort variants appended by discovery (`gpt-6.3-astra-low`, `gpt-6.2-sol-high`)
+  // have no `discoverySource: "live"` and must fold onto their live base model rather than
+  // shadowing suffix splitting as literal upstream slugs.
+  const codexSelector = providerId === "codex" ? splitCodexGptReasoningSelector(modelId) : null;
+  const isSyntheticCodexVariant = Boolean(
+    codexSelector &&
+    directMatch &&
+    directMatch.discoverySource !== "live" &&
+    findSyncedModelMeta(syncedModels, codexSelector.baseModel)
+  );
   if (
     providerId === "codex" &&
     findRegistryModel(providerId, modelId) &&
-    findSyncedModelMeta(syncedModels, modelId)
+    directMatch &&
+    !isSyntheticCodexVariant
   ) {
     return { modelId, effort: null };
   }
   if (isSyncedEffortSkippedProvider(providerId) || !Array.isArray(syncedModels)) {
     return { modelId, effort: null };
   }
-  if (findSyncedModelMeta(syncedModels, modelId)) return { modelId, effort: null };
+  if (directMatch && !isSyntheticCodexVariant) return { modelId, effort: null };
   if (isOpenAICompatibleProvider(providerId)) {
     const { scoped, prefix } = scopeNodeModel(providerId, modelId);
     const literal =
@@ -509,6 +527,37 @@ function resolveSyncedMatch(
   return { match: undefined, modelId: resolvedModelId };
 }
 
+function resolveSyncedClaudeEffortFallback(
+  providerId: string,
+  modelId: string,
+  syncedModels: SyncedAvailableModel[]
+): { modelId: string; effort: string | null } {
+  if (providerId !== "claude" && providerId !== "anthropic") {
+    return { modelId, effort: null };
+  }
+  const { baseModel, effort } = splitClaudeEffortSuffix(modelId);
+  if (!effort || !findSyncedModelMeta(syncedModels, baseModel)) {
+    return { modelId, effort: null };
+  }
+  if (!isKnownClaudeEffortBaseModel(baseModel)) {
+    return { modelId, effort: null };
+  }
+  const registryEntry = findRegistryModel(providerId, baseModel);
+  if (
+    Array.isArray(registryEntry?.supportedThinkingEfforts) &&
+    registryEntry.supportedThinkingEfforts.length > 0
+  ) {
+    return { modelId, effort: null };
+  }
+  if (effort === "xhigh" && !supportsXHighEffort(providerId, baseModel)) {
+    return { modelId, effort: null };
+  }
+  if (effort === "max" && !supportsClaudeMaxEffort(baseModel)) {
+    return { modelId, effort: null };
+  }
+  return { modelId: baseModel, effort };
+}
+
 function resolveRuntimeModelIdAndEffort(
   providerId: string,
   modelId: string,
@@ -532,7 +581,11 @@ function resolveRuntimeModelIdAndEffort(
     !customMatch &&
     !findSyncedModelMeta(syncedModels, modelId)
   ) {
-    return resolveRegistryModelIdAndEffort(providerId, modelId);
+    const registryResolution = resolveRegistryModelIdAndEffort(providerId, modelId);
+    if (!registryResolution.effort && registryResolution.modelId === modelId) {
+      return resolveSyncedClaudeEffortFallback(providerId, modelId, syncedModels);
+    }
+    return registryResolution;
   }
   return resolution;
 }
@@ -640,7 +693,12 @@ async function lookupModelMeta(
       registryMatch,
       compatOverrideMatch
     );
-    applyCodexThinkingMetadata(metadata, providerId, resolvedModelId, Boolean(syncedMatch));
+    applyCodexThinkingMetadata(
+      metadata,
+      providerId,
+      resolvedModelId,
+      syncedMatch?.discoverySource === "live"
+    );
     if (effort) metadata.resolvedThinkingEffort = effort;
     applyInferredTargetFormat(metadata, syncedMatch, registryMatch, providerId, resolvedModelId);
 

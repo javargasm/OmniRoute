@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import * as codexClient from "../../open-sse/config/codexClient.ts";
 import { fetchCodexDiscoveryModels } from "../../src/app/api/providers/[id]/models/discovery/codex.ts";
@@ -23,6 +24,31 @@ test.afterEach(() => {
   else process.env.CODEX_CLIENT_VERSION = originalVersion;
   if (originalUserAgent === undefined) delete process.env.CODEX_USER_AGENT;
   else process.env.CODEX_USER_AGENT = originalUserAgent;
+});
+
+test("offline Codex fallback matches Docker, not the desktop wrapper or a prerelease", async () => {
+  const dockerfile = readFileSync(new URL("../../Dockerfile", import.meta.url), "utf8");
+  const pin = dockerfile.match(/@openai\/codex@([^\s]+)/)?.[1];
+  assert.equal(pin, "0.180.0");
+  assert.equal(codexClient.peekCodexClientVersion(), pin);
+  assert.equal(
+    await codexClient.refreshCodexClientVersion(async () => {
+      throw new Error("offline");
+    }),
+    pin
+  );
+  assert.equal(
+    codexClient.resolveCodexAdvertisedVersion({
+      "User-Agent": "codex_exec/0.180.0-alpha.5.1 (Mac OS; arm64)",
+    }),
+    "0.180.0"
+  );
+  assert.equal(
+    codexClient.getCodexClientVersionFromHeaders({
+      "User-Agent": "Codex/26.1218.102019",
+    }),
+    null
+  );
 });
 
 test("refresh uses official metadata without credentials and aligns synchronous headers", async () => {
@@ -123,7 +149,7 @@ test("malformed metadata, prereleases, HTTP errors and downgrades cannot replace
   const invalid = [
     Response.json({ name: "wrong-package", version: "9.9.9" }),
     Response.json({ version: "9.9.9" }),
-    registryResponse("0.180.0-beta.1"),
+    registryResponse(`${NEWER_TWO}-beta.1`),
     registryResponse("0.01.0"),
     registryResponse("9.9.9\r\nInjected: evil"),
     registryResponse("0.9.0"),

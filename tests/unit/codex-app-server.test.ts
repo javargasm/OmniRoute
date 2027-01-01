@@ -14,6 +14,7 @@ import assert from "node:assert/strict";
 
 import { isCodexAppServerRequired } from "../../open-sse/executors/codex.ts";
 import { CodexAppServerExecutor } from "../../open-sse/executors/codex-app-server.ts";
+import { prepareAppServerMedia } from "../../open-sse/executors/codex/appServerMedia.ts";
 import { CodexAppServerClient } from "../../open-sse/executors/codex/appServerClient.ts";
 import {
   translateNotification,
@@ -361,6 +362,57 @@ test("CodexAppServerExecutor: an app-server without thread/inject_items still an
   assert.match(broken.sseText, /event: response\.failed/);
 });
 
+test("app-server rejects alternate and tool media before audio authorization", async () => {
+  const audio = { type: "input_audio", file_id: "file-private" };
+  const video = { type: "input_video", video_url: "https://example.test/private" };
+  for (const body of [
+    { input: [audio], messages: [{ content: [video] }] },
+    { input: [audio], attachments: [{ image_url: "private" }] },
+    { input: [audio], contents: [{ parts: ["data:audio/wav;base64,AAAA"] }] },
+    { input: [audio, { type: "function_call_output", output: [{ content: [video] }] }] },
+    { input: [audio, { type: "function_call_output", output: [audio] }] },
+  ]) {
+    const input = makeExecuteInput({ body, credentials: { connectionId: "acct" } });
+    const result = await prepareAppServerMedia(input, input.model, () =>
+      assert.fail("unexpected authorization")
+    );
+    assert.deepEqual(result, { kind: "format" });
+  }
+});
+
+test("app-server distinguishes missing capability, file denial and verification failure", async () => {
+  const body = {
+    input: [
+      {
+        role: "user",
+        content: [
+          { type: "input_audio", file_id: "file-first" },
+          { type: "input_audio", file_id: "file-second" },
+        ],
+      },
+    ],
+  };
+  const input = makeExecuteInput({ body });
+  assert.deepEqual(await prepareAppServerMedia(input, input.model), { kind: "capability" });
+  const pinned = makeExecuteInput({ body, credentials: { connectionId: "acct" } });
+  assert.deepEqual(await prepareAppServerMedia(pinned, pinned.model), { kind: "authorization" });
+  const seen: string[] = [];
+  const denied = await prepareAppServerMedia(pinned, pinned.model, (request, account, file) => {
+    assert.equal(request, pinned);
+    assert.equal(account, "acct");
+    seen.push(file);
+    return file === "file-first";
+  });
+  assert.deepEqual(denied, { kind: "authorization" });
+  assert.deepEqual(seen, ["file-first", "file-second"]);
+  assert.deepEqual(
+    await prepareAppServerMedia(pinned, pinned.model, () => {
+      throw new Error("private");
+    }),
+    { kind: "check_failed" }
+  );
+});
+
 test("CodexAppServerExecutor: turn/start forwards input_image parts as image inputs (#21963)", async () => {
   const dataUri = "data:image/png;base64,iVBORw0KGgo=";
   const { sent } = await runStreamingTurn({
@@ -371,8 +423,9 @@ test("CodexAppServerExecutor: turn/start forwards input_image parts as image inp
         content: [
           { type: "input_text", text: "Describe this screenshot" },
           { type: "input_image", image_url: dataUri, detail: "low" },
-          { type: "input_image", image_url: { url: "https://example.com/a.png" } },
-          { type: "input_image", image_url: "https://example.com/b.png", detail: "bogus" },
+          { type: "input_text", text: "then" },
+          { type: "input_image", image_url: { url: dataUri } },
+          { type: "input_image", image_url: dataUri, detail: "bogus" },
         ],
       },
     ],
@@ -381,8 +434,9 @@ test("CodexAppServerExecutor: turn/start forwards input_image parts as image inp
   assert.deepEqual((turnStart!.params as Record<string, unknown>).input, [
     { type: "text", text: "Describe this screenshot", text_elements: [] },
     { type: "image", url: dataUri, detail: "low" },
-    { type: "image", url: "https://example.com/a.png" },
-    { type: "image", url: "https://example.com/b.png" },
+    { type: "text", text: "then", text_elements: [] },
+    { type: "image", url: dataUri },
+    { type: "image", url: dataUri },
   ]);
 });
 

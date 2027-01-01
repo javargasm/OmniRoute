@@ -1,3 +1,11 @@
+import { classifyVideoTarget, type VideoAdmission } from "@/lib/astraVideo/admission";
+import { hasVideoAttachment, isCodexAstra } from "@/lib/astraVideo/detect";
+import {
+  authorizeVideo,
+  resolvePrivateVideoModel,
+  type AuthorizedVideo,
+} from "./chat/astraAdmission";
+import { runResolvedVideoBridge, type VideoBridgeResult } from "./chat/resolvedVideoBridge";
 import { runWithResponseFences } from "@omniroute/open-sse/handlers/chatCore/apiKeyFailureFence.ts";
 import { normalizeChatPrompt } from "./chat/normalizeChatPrompt.ts";
 import { hasAccountQueue } from "@omniroute/open-sse/services/accountQueuePolicy.ts";
@@ -267,7 +275,7 @@ import { shouldIsolateProbeFailures } from "@/shared/utils/probeOrigin";
 import { getCircuitBreaker, isLocalStreamLifecycleError } from "../../shared/utils/circuitBreaker";
 import { maybeMarkChatAccountExhaustedFrom429 } from "../services/chatQuotaExhaustion";
 import { noteFailedAnswer } from "./chat/failedAnswer.ts";
-import { markQuotaHealthy } from "../../domain/quotaCache";
+import { hasRecentClaudeHeaderExhaustion, markQuotaHealthy } from "../../domain/quotaCache";
 import { armCodexQuotaRecovery } from "../services/codexQuotaRecoveryRecheck";
 import {
   lookupSessionAffinityConnectionId,
@@ -348,6 +356,11 @@ import {
   resolveScopedConnectionRestrictions,
 } from "../services/connectionRestrictions.ts";
 import { resolveAntigravityClientEffortRoute } from "../services/antigravityClientEffortRouting.ts";
+import {
+  isClaudeQuotaExhaustionFailure,
+  rebindClaudeSeatPinOnQuotaExhausted,
+  resolveClaudeSeatPin,
+} from "../services/claudeSeatPin.ts";
 
 registerCodexQuotaFetcher();
 registerQuotaTrackersBatch();
@@ -526,7 +539,8 @@ async function handleAdmittedChat(
   preParsedBody: any = null,
   correlationId: string | undefined,
   admissionContext: chatAdmission.ChatAdmissionContext,
-  signal: AbortSignal | null = request?.signal ?? null // #15010 deadline-aware lifecycle signal
+  signal: AbortSignal | null = request?.signal ?? null, // #15010 deadline-aware lifecycle signal
+  videoAdmission?: VideoAdmission
 ) {
   // Pipeline: Start request telemetry
   const reqId = correlationId || generateRequestId();
@@ -535,7 +549,7 @@ async function handleAdmittedChat(
   let body;
   try {
     telemetry.startPhase("parse");
-    body = await resolveChatRequestBody(request, preParsedBody);
+    body = videoAdmission?.body ?? (await resolveChatRequestBody(request, preParsedBody));
     telemetry.endPhase();
   } catch {
     log.warn("CHAT", "Invalid JSON body");
@@ -549,6 +563,15 @@ async function handleAdmittedChat(
     });
   }
 
+  const reservedVideo = videoAdmission?.consume(request);
+  if (videoAdmission && (!reservedVideo || body.model !== reservedVideo.model))
+    return errorResponse(503, "Astra video admission lost");
+  const rawVideo = !reservedVideo && hasVideoAttachment(body);
+  if (
+    rawVideo &&
+    (await classifyVideoTarget(body?.model, new URL(request.url).pathname)) !== "other"
+  )
+    return errorResponse(503, "Astra video requires private admission");
   if ((body = rejectPayload(body, request, reqId)) instanceof Response) return body;
   // Only the server's policy resolver may attach execution directives or route traces.
   // Discard lookalike JSON fields supplied by callers before evaluating any rule.
@@ -819,7 +842,9 @@ async function handleAdmittedChat(
     log.debug("AUTH", "No API key provided (local mode)");
   }
 
-  const internalUsageCommandResponse = await handleInternalUsageCommand(request, body);
+  const internalUsageCommandResponse = reservedVideo
+    ? null
+    : await handleInternalUsageCommand(request, body);
   if (internalUsageCommandResponse) {
     recordTelemetry(telemetry);
     return internalUsageCommandResponse;
@@ -877,11 +902,17 @@ async function handleAdmittedChat(
   }
 
   // T04: client-provided external session header has priority over generated fingerprint.
-  const externalSessionId = extractExternalSessionId(request.headers);
+  const externalSessionId = reservedVideo
+    ? randomUUID()
+    : extractExternalSessionId(request.headers);
   const sessionId = externalSessionId || generateStableSessionId(body);
-  const unscopedSessionAffinityKey = extractSessionAffinityKey(body, request.headers) || sessionId;
-  const requestedConnectionId = request.headers.get("x-omniroute-connection")?.trim() || null;
-  if (sessionId) {
+  const unscopedSessionAffinityKey = reservedVideo
+    ? sessionId
+    : extractSessionAffinityKey(body, request.headers) || sessionId;
+  const requestedConnectionId = reservedVideo
+    ? null
+    : request.headers.get("x-omniroute-connection")?.trim() || null;
+  if (sessionId && !reservedVideo) {
     touchSession(sessionId);
   }
 
@@ -901,6 +932,7 @@ async function handleAdmittedChat(
     if (policy.apiKeyInfo) bindKeyQuotaReservation(policy.apiKeyInfo, policy.keyQuotaReservation);
   }
   if (policy.rejection) {
+    if (reservedVideo) return policy.rejection;
     log.warn(
       "POLICY",
       `API key policy rejected: ${modelStr} (key=${policy.apiKeyInfo?.id || "unknown"})`
@@ -915,6 +947,10 @@ async function handleAdmittedChat(
     });
   }
   const apiKeyInfo = policy.apiKeyInfo;
+  const astraVideo = reservedVideo
+    ? await authorizeVideo(reservedVideo, apiKey, apiKeyInfo?.id)
+    : undefined;
+  if (astraVideo instanceof Response) return astraVideo;
   // Two API keys can send the same session value (a shared header, or the same first message).
   // Scope the pin to the calling key so one key never reuses or replaces another key's pin.
   // Requests without an API key keep the plain key.
@@ -928,6 +964,7 @@ async function handleAdmittedChat(
   apiKey = policy.apiKey ?? apiKey;
   let managedLease: ManagedLeaseDispatchContext | null = null;
   if (isExclusiveLeaseManagedKey(apiKeyInfo)) {
+    if (reservedVideo) return managedComboRejection();
     try {
       validateExclusiveLeaseKeyConfiguration(apiKeyInfo);
       managedLease = {
@@ -1030,13 +1067,18 @@ async function handleAdmittedChat(
 
   // Guardrail pre-call pipeline — prompt injection, PII masking, and future custom rules.
   telemetry.startPhase("validate");
+  const deferVideoBridge =
+    rawVideo || (Boolean(body?._omniroutePreviousResponseResumed) && hasVideoAttachment(body));
   const preCallGuardrails = await guardrailRegistry.runPreCallHooks(body, {
     apiKeyInfo: apiKeyInfo as any,
-    disabledGuardrails: resolveDisabledGuardrails({
-      apiKeyInfo: (apiKeyInfo ?? null) as any,
-      body,
-      headers: request.headers,
-    }),
+    disabledGuardrails: [
+      ...(deferVideoBridge ? ["video-bridge"] : []),
+      ...resolveDisabledGuardrails({
+        apiKeyInfo: (apiKeyInfo ?? null) as any,
+        body,
+        headers: request.headers,
+      }),
+    ],
     endpoint: new URL(request.url).pathname,
     headers: request.headers,
     log,
@@ -1096,7 +1138,7 @@ async function handleAdmittedChat(
   // Modality Bridge transparency (Task 9): non-null only when a pre-call bridge
   // guardrail transformed the payload (describe path) — stamped on the main
   // success exits below via withModalityBridgeHeader().
-  const modalityBridgeHeader = buildModalityBridgeResponseHeaders(preCallGuardrails.results);
+  let modalityBridgeHeader = buildModalityBridgeResponseHeaders(preCallGuardrails.results);
   const imageRouting = readImageRouting(preCallGuardrails.results);
   const { requireNativeVision } = imageRouting;
   const describeCall = describeCallLimits(internalSelfHop, requestedConnectionId);
@@ -1110,17 +1152,20 @@ async function handleAdmittedChat(
   // incoming HTTP request, before combo dispatch / credential retries, so
   // every attempt for this request shares the same id and the
   // agentic_conversations row is only touched once.
-  const clientConversationHeader = request.headers.get("x-omniroute-session-id")?.trim() || null;
+  const clientConversationHeader = reservedVideo
+    ? null
+    : request.headers.get("x-omniroute-session-id")?.trim() || null;
   let conversationId: string | null = null;
   try {
-    ({ conversationId } = await resolveConversationId({
-      body: body as Record<string, unknown>,
-      model: modelStr,
-      apiKeyId: apiKeyInfo?.id ?? null,
-      clientSessionIdHeader: clientConversationHeader,
-      clientSessionId: resolveClientSessionId(request.headers, body),
-      correlationId: reqId,
-    }));
+    if (!reservedVideo)
+      ({ conversationId } = await resolveConversationId({
+        body: body as Record<string, unknown>,
+        model: modelStr,
+        apiKeyId: apiKeyInfo?.id ?? null,
+        clientSessionIdHeader: clientConversationHeader,
+        clientSessionId: resolveClientSessionId(request.headers, body),
+        correlationId: reqId,
+      }));
   } catch (error) {
     // Best-effort tracking: a DB hiccup here must not turn an otherwise-working
     // chat request into a hard failure. Downstream conversationId consumers
@@ -1146,7 +1191,10 @@ async function handleAdmittedChat(
           sessionId
         );
       }
-      registerKeySession(apiKeyInfo.id, sessionId);
+      if (reservedVideo) {
+        if (!reservedVideo.publication.registerSession(apiKeyInfo.id, sessionId))
+          return errorResponse(499, "Video request closed");
+      } else registerKeySession(apiKeyInfo.id, sessionId);
     }
   }
 
@@ -1179,6 +1227,7 @@ async function handleAdmittedChat(
 
   // Short-circuit if a hook returned a direct response
   if (hookResponse) {
+    if (reservedVideo) return errorResponse(400, "Astra video hook response unsupported");
     return logHandlerRejection(errorResponse(hookResponse.status, hookResponse.body as any), {
       request,
       model: modelStr,
@@ -1237,6 +1286,32 @@ async function handleAdmittedChat(
   reasoningDecision = reasoningRouting.reasoningDecision;
   requestRoutingTags = reasoningRouting.requestRoutingTags;
 
+  if (astraVideo) {
+    const videoModel = await resolvePrivateVideoModel(resolvedModelStr, url.pathname, body);
+    if (videoModel instanceof Response) return videoModel;
+    return handleSingleModelChat(
+      { ...body, model: videoModel },
+      videoModel,
+      clientRawRequest,
+      request,
+      null,
+      apiKeyInfo,
+      telemetry,
+      {
+        sessionId,
+        sessionAffinityKey,
+        correlationId: reqId,
+        reasoningDecision,
+        reasoningIntent,
+        reasoningRequestTags: requestRoutingTags.tags,
+      },
+      null,
+      false,
+      { kind: "astra", admission: astraVideo }
+    );
+  }
+  if (deferVideoBridge && (await classifyVideoTarget(resolvedModelStr, url.pathname)) !== "other")
+    return errorResponse(400, "Video route is ambiguous");
   const autoRouting = await resolveAutoRoutingState(resolvedModelStr);
   if (autoRouting.response) return autoRouting.response;
 
@@ -1252,6 +1327,7 @@ async function handleAdmittedChat(
   if (comboRouting instanceof Response) return comboRouting;
   let { combo } = comboRouting;
   if (combo) {
+    if (deferVideoBridge) return errorResponse(400, "Video requires a single route");
     const { comboPolicyName, isVirtualAutoCombo } = comboRouting;
     const confirmedOverloadOnly = comboFallback.usesConfirmedOverloadFallback(combo);
     if (reasoningDecision) {
@@ -1725,7 +1801,18 @@ async function handleAdmittedChat(
           revokedCredentialFailoverGuard,
         },
         null,
-        false
+        false,
+        deferVideoBridge
+          ? {
+              kind: "bridge",
+              onResult(result) {
+                modalityBridgeHeader = buildModalityBridgeResponseHeaders([
+                  ...preCallGuardrails.results,
+                  result,
+                ]);
+              },
+            }
+          : undefined
       ),
   });
   recordTelemetry(telemetry);
@@ -1805,16 +1892,21 @@ function settleLockoutsAfterSuccess(
   provider: string,
   connectionId: string,
   model: string | null | undefined,
-  headers: Parameters<typeof trustedInternalTestMark>[0] | undefined
+  headers: Parameters<typeof trustedInternalTestMark>[0] | undefined,
+  proxyStartTime?: number
 ): void {
+  const skipHealthy =
+    resolveProviderId(provider) === "claude" &&
+    typeof proxyStartTime === "number" &&
+    hasRecentClaudeHeaderExhaustion(connectionId, proxyStartTime);
   if (!isFeatureFlagEnabled(UPSTREAM_RESET_LOCKOUT_GUARD_FLAG)) {
     clearModelLock(provider, connectionId, model);
-    markQuotaHealthy(connectionId);
+    if (!skipHealthy) markQuotaHealthy(connectionId);
     return;
   }
   if (trustedInternalTestMark(headers) !== null) return;
   clearModelLockExemptingUpstreamResets(provider, connectionId, model);
-  markQuotaHealthy(connectionId);
+  if (!skipHealthy) markQuotaHealthy(connectionId);
 }
 
 function astraCallerOptions(
@@ -1906,7 +1998,10 @@ async function handleSingleModelChat(
     agentGuardTrustedLiveTest?: boolean;
   } = {},
   comboStrategy: string | null = null,
-  isCombo: boolean = false
+  isCombo: boolean = false,
+  videoContext?:
+    | { kind: "astra"; admission: AuthorizedVideo }
+    | { kind: "bridge"; onResult: (result: VideoBridgeResult) => void }
 ): Promise<Response> {
   const requestUpstreamStartTimeoutMs = resolveInternalUpstreamStartTimeoutMs(request);
 
@@ -1944,6 +2039,8 @@ async function handleSingleModelChat(
   // to combo flow. This handles the case where the auto-fuzzy match in
   // resolveModelOrError found a combo but the main handler's combo lookup missed it.
   if ("combo" in resolved && resolved.combo) {
+    if (videoContext || hasVideoAttachment(body))
+      return errorResponse(400, "Video redirect unsupported");
     const redirectCombo = resolved.combo;
     const redirectPolicy = getRedirectComboPolicy(request, apiKeyInfo, modelStr, resolved);
     if (redirectPolicy.rejection) return redirectPolicy.rejection;
@@ -2090,6 +2187,10 @@ async function handleSingleModelChat(
       `phase=route_selected request=${runtimeOptions.correlationId ?? "none"} kind=${codexRequestTrace.requestKind} thread=${codexRequestTrace.threadTag} turn=${codexRequestTrace.turnTag} provider=${provider} model=${resolved.model}`
     );
   }
+  const privateVideo = videoContext?.kind === "astra" ? videoContext.admission : undefined;
+  const videoRequest = videoContext || runtimeOptions.videoBridgeLog || hasVideoAttachment(body);
+  if (videoRequest && Boolean(privateVideo) !== isCodexAstra(provider, model))
+    return errorResponse(503, "Astra video route changed");
   // Custom OpenAI-compatible node: a POST with an ambiguous outcome is never replayed
   // (see chat/customNodeReplayPolicy.ts); definite rejections keep normal fallback.
   const customProviderNoReplay = isCustomOpenAICompatibleProvider(provider);
@@ -2139,8 +2240,10 @@ async function handleSingleModelChat(
   const restrictions = await resolveScopedConnectionRestrictions(
     resolveConnectionRestrictions(apiKeyInfo, pinTarget, isCombo),
     apiKeyInfo?.allowedQuotas,
-    antigravityEffort?.connectionIds
+    privateVideo?.grant.connectionIds ?? antigravityEffort?.connectionIds
   );
+  if (privateVideo && !restrictions.allowedConnections?.length)
+    return errorResponse(403, "Astra video connection denied");
   const narrowed = await narrowTargetConnections(
     { request, model: modelStr, body, apiKeyInfo, correlationId: runtimeOptions.correlationId },
     provider,
@@ -2148,7 +2251,30 @@ async function handleSingleModelChat(
     runtimeOptions
   );
   if ("rejection" in narrowed) return narrowed.rejection;
-  const effectiveAllowedConnections = narrowed.allowed;
+  const baseAllowedConnections = narrowed.allowed;
+  let effectiveAllowedConnections = baseAllowedConnections;
+  let claudeSeatPinned = false;
+
+  // Claude seat pinning: narrow the pool to this key's seat so transient errors stay on
+  // one seat, while rebinding to a healthy sibling when the seat exhausts its quota.
+  if (
+    !hasForcedConnection &&
+    !runtimeOptions.managedLease &&
+    !forceLiveComboTest &&
+    !runtimeOptions.automatedProbe
+  ) {
+    const seat = await resolveClaudeSeatPin({
+      provider,
+      ownerKey: apiKeyInfo?.id ?? null,
+      allowedConnectionIds: baseAllowedConnections,
+      requestedModel: model,
+    });
+    if (seat) {
+      effectiveAllowedConnections = [seat];
+      claudeSeatPinned = true;
+      restrictions.sources = [...restrictions.sources, "claude_seat_pin"];
+    }
+  }
 
   const bypassReason = forceLiveComboTest
     ? "combo live test"
@@ -2703,6 +2829,54 @@ async function handleSingleModelChat(
         releaseAttempt();
         return effectiveRejection;
       }
+      if (videoRequest && Boolean(privateVideo) !== isCodexAstra(provider, effectiveModel)) {
+        releaseAttempt();
+        return errorResponse(503, "Astra video route changed");
+      }
+      if (privateVideo) {
+        try {
+          const route = await safeResolveProxy(
+            credentials.connectionId,
+            apiKeyInfo?.id,
+            provider,
+            comboName,
+            runtimeOptions.sessionAffinityKey
+          );
+          const { dispatchAstraVideo } = await import("@/lib/astraVideo/dispatch");
+          return await dispatchAstraVideo({
+            ...privateVideo,
+            route,
+            credentials,
+            model: effectiveModel,
+            body: requestBody,
+            signal: requestSignal,
+            apiKeyTier: apiKeyInfo?.codexServiceMode,
+            clientHeaders: clientRawRequest?.headers,
+          });
+        } catch {
+          return errorResponse(503, "Astra video unavailable");
+        } finally {
+          releaseAttempt();
+        }
+      }
+      let bridgeLog = runtimeOptions.videoBridgeLog;
+      if (videoContext?.kind === "bridge") {
+        const bridge = await runResolvedVideoBridge(requestBody, {
+          model: `${provider}/${effectiveModel}`,
+          provider,
+          signal: requestSignal,
+          headers: request.headers,
+          apiKeyInfo,
+          log,
+        });
+        if (bridge instanceof Response) {
+          releaseAttempt();
+          return bridge;
+        }
+        requestBody = bridge.payload;
+        bridgeLog = bridge.log;
+        videoContext.onResult(bridge.result);
+      }
       let injectedHandoff = null;
       const handoffSessionId = scopeHandoffSessionId(runtimeOptions.sessionId, apiKeyInfo?.id);
       if (
@@ -2881,11 +3055,12 @@ async function handleSingleModelChat(
             sessionAffinityKey: runtimeOptions.sessionAffinityKey ?? null,
             reasoningTransportFallback: runtimeOptions.reasoningTransportFallback ?? "drop",
             managedLease: runtimeOptions.managedLease ?? null,
-            videoBridgeLog: runtimeOptions.videoBridgeLog,
+            videoBridgeLog: bridgeLog,
             checkVisionUrls,
             previousResponseResumed: runtimeOptions.previousResponseResumed,
             fallbackAttempts: runtimeOptions.fallbackAttempts,
             requestUpstreamStartTimeoutMs: preferredDeadline.timeoutMs,
+            forceLiveComboTest,
             beforeUpstreamAttempt:
               museOwner && muse.museBeforeUpstreamAttempt(museOwner, credentials),
             forcedConnectionId: hasForcedConnection ? forcedConnectionId : null, // #14116
@@ -2982,7 +3157,13 @@ async function handleSingleModelChat(
       const servedConnectionId = refreshedCredentials?.connectionId || credentials.connectionId;
       if (result.success) {
         if (isCodexResponseCurrent(result.response, true)) {
-          settleLockoutsAfterSuccess(provider, servedConnectionId, model, request?.headers);
+          settleLockoutsAfterSuccess(
+            provider,
+            servedConnectionId,
+            model,
+            request?.headers,
+            proxyStartTime
+          );
           // The account just served the model it previously rejected: drop the exact-model
           // rejection (in memory and persisted, so a restart does not re-materialize it) for
           // what was actually dispatched — a bare request may have resolved to the connection
@@ -3440,7 +3621,8 @@ async function handleSingleModelChat(
                 comboExecutionKey: null,
               },
               null, // no strategy for emergency fallback
-              Boolean(comboName) // isCombo if comboName exists
+              Boolean(comboName), // isCombo if comboName exists
+              videoContext
             );
 
             if (fallbackResponse.ok)
@@ -3659,6 +3841,22 @@ async function handleSingleModelChat(
       // already apply.
       // "none" keeps the revoked account's 401 as this request's answer (falls through below).
       if (shouldFallback && !noInRequestFallback && revokedFailoverBlock !== "none") {
+        if (
+          claudeSeatPinned &&
+          isClaudeQuotaExhaustionFailure(provider, result.status, errorStr, failureKind)
+        ) {
+          const nextSeat = await rebindClaudeSeatPinOnQuotaExhausted({
+            provider,
+            ownerKey: apiKeyInfo?.id ?? null,
+            failedConnectionId: credentials.connectionId,
+            allowedConnectionIds: baseAllowedConnections,
+            excludedConnectionIds: new Set([...excludedConnectionIds, credentials.connectionId]),
+            requestedModel: model,
+          });
+          if (nextSeat) {
+            effectiveAllowedConnections = [nextSeat];
+          }
+        }
         if (Number.isFinite(cooldownMs) && cooldownMs > 0) {
           lastCooldownMs = cooldownMs;
           requestRetryLastCooldownMs = cooldownMs;

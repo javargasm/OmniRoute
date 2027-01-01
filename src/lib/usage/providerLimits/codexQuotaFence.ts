@@ -26,13 +26,15 @@ export function codexFenceBeforeRead(
 export async function withCodexQuotaObservation(
   connection: ProviderConnectionLike,
   usage: JsonRecord,
-  readStartedAt: string
+  readStartedAt: string,
+  onConflict?: () => void
 ): Promise<ProviderConnectionLike> {
   const data = await syncCodexQuotaObservation(
     connection.id,
     usage,
     connection.providerSpecificData,
-    readStartedAt
+    readStartedAt,
+    onConflict
   );
   return data ? { ...connection, providerSpecificData: data } : connection;
 }

@@ -1,0 +1,58 @@
+{
+  "policy": {
+    "schemaVersion": 1,
+    "revision": 1,
+    "bindings": [
+      {
+        "keyId": "k",
+        "principalId": "p",
+        "workspaceId": "w",
+        "connectionIds": ["c"],
+        "visual": true,
+        "audio": false,
+        "active": true
+      }
+    ]
+  },
+  "lengths": [
+    [0, false],
+    [1, true],
+    [255, true],
+    [256, true],
+    [257, false]
+  ],
+  "invalidIds": [null, false, 7, " x", "x\n", "\u0085x", "x\ufeff", "\ud800"],
+  "invalidBindings": [
+    { "keyId": "env-key" },
+    { "keyId": "self-loop" },
+    { "connectionIds": [] },
+    { "connectionIds": "c" },
+    { "connectionIds": ["c", "c"] },
+    { "active": 1 },
+    { "visual": "true" },
+    { "audio": null },
+    { "extra": false }
+  ],
+  "invalidPolicies": [
+    { "schemaVersion": true },
+    { "schemaVersion": null },
+    { "schemaVersion": 2 },
+    { "schemaVersion": "1" },
+    { "revision": true },
+    { "revision": 0 },
+    { "revision": -1 },
+    { "revision": 1.5 },
+    { "revision": "1" },
+    { "revision": 9007199254740992 },
+    { "bindings": {} },
+    { "bindings": [null] },
+    { "extra": true }
+  ],
+  "invalidJson": [
+    "{",
+    "\ufeff{\"revision\":1,\"bindings\":[]}",
+    "{\"revision\":1.00000000000000001,\"bindings\":[]}",
+    "{\"revision\":1e0,\"bindings\":[]}",
+    "{\"schemaVersion\":1.0,\"revision\":1,\"bindings\":[]}"
+  ]
+}

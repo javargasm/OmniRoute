@@ -9,8 +9,6 @@ import {
 import { withApiKeyCodexServiceMode } from "../../src/lib/providers/codexApiKeyServiceMode.ts";
 import { APP_SERVER_PSD } from "./_helpers/codexAppServerFakes.ts";
 
-// The app-server adapter forwards only text and input_image parts, so inline audio
-// sent over that transport must be refused instead of dropped (#23657 review).
 const connects: string[] = [];
 test.before(() => {
   __setCodexWebSocketTransportForTesting(async (url: string) => {
@@ -37,11 +35,11 @@ async function runAppServerTurn(
   return result && "response" in result ? result.response : null;
 }
 
-test("the app-server transport refuses inline audio with a clear 400 before connecting", async () => {
+test("the app-server transport refuses audio without a pinned catalog with a clear 400 before connecting", async () => {
   connects.length = 0;
   const response = await runAppServerTurn([
     { type: "input_text", text: "transcribe this" },
-    { type: "input_audio", input_audio: { data: "UklGRg==", format: "wav" } },
+    { type: "input_audio", audio_url: "data:audio/wav;base64,UklGRg==" },
   ]);
   assert.equal(response?.status, 400);
   const body = (await response?.json()) as { error?: { message?: string } };
@@ -67,5 +65,30 @@ test("a forced API-key service mode is still refused on the app-server transport
   assert.equal(response?.status, 400);
   const body = (await response?.json()) as { error?: { message?: string } };
   assert.match(body.error?.message ?? "", /service mode/i);
+  assert.deepEqual(connects, []);
+});
+
+test("invalid app-server media never opens a socket or reflects private input", async () => {
+  connects.length = 0;
+  for (const part of [
+    { type: "input_audio", audio_url: "https://example.test/private" },
+    { type: "input_audio", audio_url: "file:///private" },
+    { type: "input_audio", audio_url: "data:video/mp4;base64,AAAA" },
+    { type: "input_audio", audio_url: "data:audio/wav;base64,!private" },
+    { type: "input_audio", audio_url: "data:audio/wav;base64,AAAA", file_id: "file-private" },
+    { type: "input_image", image_url: "https://example.test/private" },
+    { type: "input_image", image_url: { url: "file:///private" } },
+    { type: "localAudio", path: "/private" },
+    { type: "input_video", video_url: "https://example.test/private" },
+    { type: "audio_url", audio_url: { url: "https://example.test/private" } },
+    { type: "input_audio", file_id: "../private" },
+    { type: "input_audio", file_id: "file-private", content: "hello" },
+  ]) {
+    const response = await runAppServerTurn([part]);
+    assert.equal(response?.status, 400);
+    const text = await response!.text();
+    assert.match(text, /codex_invalid_media/);
+    assert.doesNotMatch(text, /private/);
+  }
   assert.deepEqual(connects, []);
 });

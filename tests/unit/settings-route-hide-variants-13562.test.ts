@@ -36,12 +36,12 @@ interface HideVariantSettings {
 test("PATCH /api/settings persists hideAutoCombos / hideNoThinkVariants (#13562)", async () => {
   const before = (await settingsDb.getSettings()) as unknown as HideVariantSettings;
   assert.equal(before.hideAutoCombos, false);
-  assert.equal(before.hideNoThinkVariants, false);
+  assert.equal(before.hideNoThinkVariants, true);
 
   const response = await settingsRoute.PATCH(
     await makeManagementSessionRequest("http://localhost/api/settings", {
       method: "PATCH",
-      body: { hidePaidModels: true, hideAutoCombos: true, hideNoThinkVariants: true },
+      body: { hidePaidModels: true, hideAutoCombos: true, hideNoThinkVariants: false },
     })
   );
   const after = (await settingsDb.getSettings()) as unknown as HideVariantSettings;
@@ -49,5 +49,5 @@ test("PATCH /api/settings persists hideAutoCombos / hideNoThinkVariants (#13562)
   assert.equal(response.status, 200, "route should accept the PATCH");
   assert.equal(after.hidePaidModels, true, "control key should persist");
   assert.equal(after.hideAutoCombos, true, "hideAutoCombos should have persisted");
-  assert.equal(after.hideNoThinkVariants, true, "hideNoThinkVariants should have persisted");
+  assert.equal(after.hideNoThinkVariants, false, "hideNoThinkVariants should have persisted");
 });

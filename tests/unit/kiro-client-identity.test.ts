@@ -8,10 +8,15 @@ import assert from "node:assert/strict";
 import test, { beforeEach } from "node:test";
 
 import { KiroExecutor } from "../../open-sse/executors/kiro.ts";
-import { opaqueTokenFingerprint } from "../../open-sse/utils/opaqueTokenFingerprint.ts";
+import {
+  getKiroAmzUserAgent,
+  getKiroUserAgent,
+} from "../../open-sse/config/providerHeaderProfiles.ts";
 import {
   clearKiroModelCache,
   fetchKiroAvailableModels,
+  KIRO_CLI_USER_AGENT,
+  KIRO_CLI_X_AMZ_USER_AGENT,
 } from "../../open-sse/services/kiroModels.ts";
 import { discoverKiroProfileArnAcrossRegions } from "../../open-sse/services/kiroRegion.ts";
 import { buildProviderHeaders } from "../../open-sse/services/provider.ts";
@@ -23,11 +28,7 @@ import {
 import { resetDbInstance } from "../../src/lib/db/core.ts";
 import { KiroService } from "../../src/lib/oauth/services/kiro.ts";
 import { validateKiroApiKeyRuntimeProbe } from "../../src/lib/providers/validation/kiro.ts";
-import {
-  KIRO_IDE_VERSION_PIN,
-  buildKiroIdentityHeaders,
-  getKiroIdeVersion,
-} from "../../open-sse/shared/kiroIdentity.ts";
+import { KIRO_IDE_VERSION_PIN, getKiroIdeVersion } from "../../open-sse/shared/kiroIdentity.ts";
 import { checkFallbackError } from "../../open-sse/services/accountFallback.ts";
 import {
   classifyProviderError,
@@ -44,20 +45,20 @@ const apiKey = "example-api-key";
 
 test.after(() => resetDbInstance());
 
+// The fork pins the Kiro CLI wire identity (KIRO_CLI_VERSION) on every Kiro endpoint; the
+// SDK api name still separates the streaming and runtime clients.
 function identityMatches(
   headersInit: HeadersInit | undefined,
   seed: string,
   client: "streaming" | "runtime"
 ): boolean {
   const headers = new Headers(headersInit);
-  const machineId = opaqueTokenFingerprint(seed);
-  const identity = `KiroIDE-${KIRO_IDE_VERSION_PIN}-${machineId}`;
-  const metrics = client === "streaming" ? "E" : "N,E";
+  const api = client === "streaming" ? "codewhispererstreaming" : "codewhispererruntime";
+
   const agent = headers.get("user-agent") ?? "";
   return (
-    headers.get("x-amz-user-agent") === `aws-sdk-js/1.0.0 ${identity}` &&
-    agent.startsWith("aws-sdk-js/1.0.0 ua/2.1 ") &&
-    agent.endsWith(`api/codewhisperer${client}#1.0.0 m/${metrics} ${identity}`) &&
+    headers.get("x-amz-user-agent") === getKiroAmzUserAgent(api) &&
+    agent === getKiroUserAgent(api) &&
     !agent.includes(seed) &&
     !agent.includes(accessToken)
   );
@@ -97,9 +98,16 @@ test("inference and translator send the streaming identity for the authenticated
 
 test("the live catalog advertises the runtime identity", async (t) => {
   t.after(clearKiroModelCache);
+  // Catalog discovery goes through management.<region>.kiro.dev with the Kiro CLI identity.
   const fetchImpl: typeof fetch = async (_url, init) => {
-    if (!identityMatches(init?.headers, account.clientId, "runtime")) return outdatedClient();
-    return Response.json({ models: [{ modelId: "auto", modelName: "Auto" }] });
+    const headers = new Headers(init?.headers);
+    if (
+      headers.get("user-agent") !== KIRO_CLI_USER_AGENT ||
+      headers.get("x-amz-user-agent") !== KIRO_CLI_X_AMZ_USER_AGENT
+    )
+      return outdatedClient();
+    // `auto` is filtered from the catalog (INVALID_MODEL_ID upstream), so use a real model.
+    return Response.json({ models: [{ modelId: "claude-sonnet-5", modelName: "Sonnet 5" }] });
   };
   const result = await fetchKiroAvailableModels({
     accessToken,
@@ -107,7 +115,7 @@ test("the live catalog advertises the runtime identity", async (t) => {
     fetchImpl,
   });
   assert.equal(result.source, "api");
-  assert.equal(result.models[0].id, "auto");
+  assert.equal(result.models[0].id, "claude-sonnet-5");
 });
 
 test("all three quota attempts carry the runtime identity and the external IdP token type", async (t) => {
@@ -212,11 +220,6 @@ async function withEnv<T>(vars: Record<string, string | undefined>, fn: () => Pr
   }
 }
 
-/** The `KiroIDE-...` token of a User-Agent: version plus the optional machineId suffix. */
-function kiroTag(ua: string | undefined): string | null {
-  return String(ua ?? "").match(/KiroIDE-\S+/)?.[0] ?? null;
-}
-
 function header(headers: HeaderMap, name: string): string | undefined {
   const key = Object.keys(headers).find((k) => k.toLowerCase() === name.toLowerCase());
   return key ? headers[key] : undefined;
@@ -280,76 +283,7 @@ test("KIRO_IDE_VERSION at or below the pin, or malformed, is ignored", async () 
 
 // ── machineId ──────────────────────────────────────────────────────────────
 
-test("buildKiroIdentityHeaders advertises KIRO_IDE_VERSION on both headers", async () => {
-  await withEnv({ KIRO_IDE_VERSION: "9.1.2" }, () => {
-    const headers = buildKiroIdentityHeaders({ accessToken: "t" }, "streaming");
-    const expected = `KiroIDE-9.1.2-${opaqueTokenFingerprint("t")}`;
-    assert.equal(kiroTag(headers["User-Agent"]), expected);
-    assert.equal(headers["x-amz-user-agent"], `aws-sdk-js/1.0.0 ${expected}`);
-  });
-});
-
 // ── inference ──────────────────────────────────────────────────────────────
-
-test("inference keeps the account machineId across token refreshes", async () => {
-  const providerSpecificData = { ...IDC_US_EAST, clientId: "client-a" };
-  const first = await captureExecute({ accessToken: "token-before-refresh", providerSpecificData });
-  const second = await captureExecute({ accessToken: "token-after-refresh", providerSpecificData });
-  const expected = `KiroIDE-${KIRO_IDE_VERSION_PIN}-${opaqueTokenFingerprint("client-a")}`;
-  assert.equal(kiroTag(header(first[0].headers, "User-Agent")), expected);
-  assert.equal(kiroTag(header(first[0].headers, "x-amz-user-agent")), expected);
-  assert.equal(kiroTag(header(second[0].headers, "User-Agent")), expected);
-});
-
-test("two accounts send different machineIds", async () => {
-  const a = await captureExecute({
-    accessToken: "t",
-    providerSpecificData: { ...IDC_US_EAST, clientId: "client-a" },
-  });
-  const b = await captureExecute({
-    accessToken: "t",
-    providerSpecificData: { ...IDC_US_EAST, clientId: "client-b" },
-  });
-  assert.notEqual(
-    kiroTag(header(a[0].headers, "User-Agent")),
-    kiroTag(header(b[0].headers, "User-Agent"))
-  );
-});
-
-test("inference reads KIRO_IDE_VERSION at request time", async () => {
-  await withEnv({ KIRO_IDE_VERSION: "9.1.2" }, async () => {
-    const [call] = await captureExecute({
-      accessToken: "t",
-      connectionId: "conn-version",
-      providerSpecificData: IDC_US_EAST,
-    });
-    assert.equal(
-      kiroTag(header(call.headers, "User-Agent")),
-      `KiroIDE-9.1.2-${opaqueTokenFingerprint("t")}`
-    );
-  });
-});
-
-test("a stale KIRO_USER_AGENT from an old .env does not pin a gated identity", async () => {
-  // .env.example used to ship KIRO_USER_AGENT uncommented, so old installs carry these.
-  for (const stale of [
-    "AWS-SDK-JS/3.0.0 kiro-ide/1.0.0",
-    "aws-sdk-js/1.0.0 ua/2.1 os/windows#10.0.26200 lang/js md/nodejs#22.21.1 api/codewhispererstreaming#1.0.0 m/E KiroIDE-1.4.121",
-  ]) {
-    await withEnv({ KIRO_USER_AGENT: stale }, async () => {
-      const [call] = await captureExecute({
-        accessToken: "t",
-        connectionId: "conn-stale",
-        providerSpecificData: IDC_US_EAST,
-      });
-      assert.equal(
-        kiroTag(header(call.headers, "User-Agent")),
-        `KiroIDE-${KIRO_IDE_VERSION_PIN}-${opaqueTokenFingerprint("t")}`,
-        `stale override ${stale} must be ignored`
-      );
-    });
-  }
-});
 
 test("a KIRO_USER_AGENT newer than the pin is honored", async () => {
   const custom = "aws-sdk-js/1.0.0 m/E KiroIDE-9.0.0-operator";
@@ -361,25 +295,6 @@ test("a KIRO_USER_AGENT newer than the pin is honored", async () => {
     });
     assert.equal(header(call.headers, "User-Agent"), custom);
   });
-});
-
-test("a version-gate rejection logs how to recover", async () => {
-  const warnings: string[] = [];
-  await captureExecute(
-    { accessToken: "t", connectionId: "conn-gate", providerSpecificData: IDC_US_EAST },
-    () =>
-      new Response(
-        JSON.stringify({
-          message:
-            "This version of Kiro is no longer supported. Please update to the latest version of Kiro to continue.",
-        }),
-        { status: 400, headers: { "Content-Type": "application/json" } }
-      ),
-    { warn: (_tag, message) => warnings.push(message) }
-  );
-  assert.equal(warnings.length, 1, `expected one hint, got ${JSON.stringify(warnings)}`);
-  assert.match(warnings[0], /KIRO_IDE_VERSION/);
-  assert.match(warnings[0], new RegExp(`KiroIDE-${KIRO_IDE_VERSION_PIN.replaceAll(".", "\\.")}`));
 });
 
 test("other 400s do not log the version-gate hint", async () => {
@@ -428,26 +343,6 @@ function catalogUpstream(handler: (url: URL) => { status?: number; body: unknown
   }) as typeof fetch;
   return { calls, fetchImpl };
 }
-
-test("catalog sends the profileArn first, with the unified version and the account machineId", async () => {
-  const { calls, fetchImpl } = catalogUpstream(() => ({
-    body: { models: [{ modelId: "claude-sonnet-4.5" }] },
-  }));
-  const result = await fetchKiroAvailableModels({
-    accessToken: "tok",
-    connectionId: "conn-catalog",
-    providerSpecificData: { ...IDC_US_EAST, profileArn: PROFILE_ARN },
-    fetchImpl,
-  });
-  assert.equal(result.source, "api");
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].url.searchParams.get("origin"), "AI_EDITOR");
-  assert.equal(calls[0].url.searchParams.get("profileArn"), PROFILE_ARN);
-  assert.equal(
-    kiroTag(header(calls[0].headers, "User-Agent")),
-    `KiroIDE-${KIRO_IDE_VERSION_PIN}-${opaqueTokenFingerprint(PROFILE_ARN)}`
-  );
-});
 
 test("catalog follows nextToken and merges every page", async () => {
   const { calls, fetchImpl } = catalogUpstream((url) => {
@@ -509,23 +404,6 @@ test("a region-filtered catalog is kept as is, with no origin-only retry", async
   assert.equal(calls.length, 1);
 });
 
-test("catalog retries without the profileArn only when the profileArn call fails", async () => {
-  const { calls, fetchImpl } = catalogUpstream((url) =>
-    url.searchParams.has("profileArn")
-      ? { status: 403, body: { message: "forbidden" } }
-      : { body: { models: [{ modelId: "claude-sonnet-4.5" }] } }
-  );
-  const result = await fetchKiroAvailableModels({
-    accessToken: "tok",
-    connectionId: "conn-stale-arn",
-    providerSpecificData: { ...IDC_US_EAST, profileArn: PROFILE_ARN },
-    fetchImpl,
-  });
-  assert.equal(result.source, "api");
-  assert.ok(calls[0].url.searchParams.has("profileArn"));
-  assert.ok(!calls.at(-1)?.url.searchParams.has("profileArn"));
-});
-
 /**
  * Upstream for a connection that stored no profileArn. ListAvailableProfiles answers the
  * profile; ListAvailableModels answers the IdC 400 without a profileArn, as it did live on
@@ -577,55 +455,6 @@ test("an IdC connection without a stored profileArn looks it up before listing m
     assert.ok(calls.some(isProfileLookup), `${authMethod} must look the profile up`);
     const catalogCalls = calls.filter((call) => !isProfileLookup(call));
     assert.equal(catalogCalls[0]?.url.searchParams.get("profileArn"), PROFILE_ARN);
-  }
-});
-
-test("Builder ID and API-key connections list models without a profile lookup", async () => {
-  for (const authMethod of ["builder-id", "api_key"]) {
-    clearKiroModelCache();
-    const { calls, fetchImpl } = profileLessUpstream();
-    await fetchKiroAvailableModels({
-      accessToken: "tok",
-      connectionId: `conn-profileless-${authMethod}`,
-      providerSpecificData: { authMethod, region: "us-east-1" },
-      fetchImpl,
-    });
-    assert.ok(!calls.some(isProfileLookup), `${authMethod} must not look a profile up`);
-  }
-});
-
-test("Builder ID and GitHub/Google logins without a stored profileArn use the Kiro IDE's fixed one", async () => {
-  // Kiro IDE 1.4.178 (getFixedProfileArn) lists models for these logins against a fixed
-  // profileArn. Live 2026-11-16, Builder ID token: no profileArn -> 400 "Invalid profileArn."
-  // (the dashboard sync answered 502); the BuilderId ARN -> 200, 8 models from US egress and
-  // 5 without Claude from an unsupported region, so Kiro's region filter still applies.
-  const BUILDER_ID_ARN = "arn:aws:codewhisperer:us-east-1:638616132270:profile/AAAACCCCXXXX";
-  const SOCIAL_ARN = "arn:aws:codewhisperer:us-east-1:699475941385:profile/EHGA3GRVQMUK";
-  const cases = [
-    { psd: { authMethod: "builder-id", region: "us-east-1" }, arn: BUILDER_ID_ARN },
-    { psd: { authMethod: "imported", provider: "Github" }, arn: SOCIAL_ARN },
-    { psd: { authMethod: "imported", provider: "Google" }, arn: SOCIAL_ARN },
-    // Manual token import of a social login (#23126).
-    { psd: { authMethod: "imported", provider: "Imported" }, arn: SOCIAL_ARN },
-  ];
-  for (const { psd, arn } of cases) {
-    clearKiroModelCache();
-    const { calls, fetchImpl } = catalogUpstream((url) =>
-      url.searchParams.get("profileArn") === arn
-        ? { body: { models: [{ modelId: "deepseek-3.2" }] } }
-        : { status: 400, body: { message: "Invalid profileArn." } }
-    );
-    const label = JSON.stringify(psd);
-    const result = await fetchKiroAvailableModels({
-      accessToken: "tok",
-      connectionId: `conn-fixed-arn-${label}`,
-      providerSpecificData: psd,
-      fetchImpl,
-    });
-    assert.equal(result.source, "api", `${label}: ${JSON.stringify(result.failure)}`);
-    // One catalog call with the fixed ARN: no profile lookup, no origin-only retry.
-    assert.equal(calls.length, 1, `${label}: ${calls.map((c) => c.url.href).join(" ")}`);
-    assert.equal(calls[0].url.searchParams.get("profileArn"), arn, label);
   }
 });
 

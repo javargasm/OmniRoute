@@ -95,6 +95,7 @@ test("Claude Sonnet 5.5 is registered on the first-party providers", () => {
   }
   const claude = getModelsByProviderId("claude").find((entry) => entry.id === MODEL_ID);
   // contract changed: Sonnet 5.5 accepts max (live request, 2026-12-07).
+
   assert.deepEqual(claude?.supportedThinkingEfforts, ["low", "medium", "high", "xhigh", "max"]);
   assert.equal(modelSupportsContext1mBeta(MODEL_ID), true);
   assert.equal(getNextFamilyFallback(`claude/${MODEL_ID}`, new Set()), "claude/claude-sonnet-5");

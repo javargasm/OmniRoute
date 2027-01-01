@@ -98,7 +98,11 @@ export async function selectedAstraCatalog(
   const raw = requestedModel.slice(requestedModel.lastIndexOf("/") + 1);
   if (!isAstraSlug(raw)) return {};
   const rows = await getSyncedAvailableModelsForConnection("codex", connection.id);
-  const model = rows.find((row) => row.id === raw) ?? rows.find((row) => row.id === GPT_6_3_ASTRA);
+  const model =
+    rows.find((row) => row.id === raw && row.discoverySource === "live") ??
+    rows.find((row) => row.id === GPT_6_3_ASTRA && row.discoverySource === "live") ??
+    rows.find((row) => row.id === GPT_6_3_ASTRA) ??
+    rows.find((row) => row.id === raw);
   const target = model?.id ?? raw;
   const original = catalogSnapshot(model, connection, version);
   const connectionId = connection.id;
@@ -108,6 +112,7 @@ export async function selectedAstraCatalog(
       status: original.status,
       minimalClientVersion: model?.minimalClientVersion,
       efforts: model?.supportedThinkingEfforts,
+      supportsAudio: model?.discoverySource === "live" && model.supportsAudio === true,
       fast: Boolean(
         model?.serviceTiers?.some((tier) => tier.id === "priority") ||
         model?.additionalSpeedTiers?.includes("fast")

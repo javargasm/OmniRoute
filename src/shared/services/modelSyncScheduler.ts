@@ -125,7 +125,9 @@ const fetchWithDispatcher = undiciFetch as unknown as (
   init: RequestInit & { dispatcher: Dispatcher }
 ) => Promise<Response>;
 
-export const fetchModelSyncInternal: typeof fetch = async (input, init = {}) => {
+type ModelSyncFetch = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+
+export const fetchModelSyncInternal: ModelSyncFetch = async (input, init = {}) => {
   const inputUrl =
     typeof input === "string" || input instanceof URL ? new URL(input) : new URL(input.url);
   const expectedBase = new URL(getModelSyncInternalBaseUrl());
@@ -524,6 +526,16 @@ export function startModelSyncScheduler(
   })().catch(() => {
     // silent
   });
+
+  // Codex-only: re-register the reasoning levels stored on the synced Codex catalog so
+  // discovered effort variants (e.g. gpt-6-sol-max) resolve right after a restart.
+  void import("./codexReasoningLevels")
+    .then(({ hydrateCodexReasoningLevelsFromSyncedModels }) =>
+      hydrateCodexReasoningLevelsFromSyncedModels()
+    )
+    .catch(() => {
+      // silent
+    });
 
   // Then run on the regular interval, phase-shifted against cleanup.ts's
   // own 6h scheduler (#13973). The period stays `effectiveIntervalMs`; only

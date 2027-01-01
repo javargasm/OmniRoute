@@ -12,9 +12,10 @@
  */
 
 import { normalizePayloadForLog } from "@/lib/logPayloads";
-import { extractSSEErrorFrame } from "../sseParser.ts";
+import { extractSSEErrorFrame, extractSSEErrorMessage } from "../sseParser.ts";
 import { isEmptyContentResponse } from "../../services/errorClassifier.ts";
 import { CONNECTION_AUTH_STATUSES } from "../../utils/bareSseError.ts";
+import { buildErrorBody } from "../../utils/error.ts";
 import { readNonStreamingResponseBody } from "./nonStreamingResponseBody.ts";
 import { parseJsonDocumentBehindEventStream } from "./nonStreamingJsonDocument.ts";
 import { isTruncatedStreamBody } from "../sseParser/truncation.ts";
@@ -115,11 +116,20 @@ function parseBufferedEventStream(
   logBufferedEventStream(opts, streamKind);
   const parsedFromSSE = parseNonStreamingSSEPayload(streamPayload, targetFormat, model);
 
+  const parsedChoices = parsedFromSSE?.body?.choices as
+    Array<{ finish_reason?: string }> | undefined;
+  const hasContentFilterChoice =
+    Array.isArray(parsedChoices) &&
+    parsedChoices.some((choice) => choice?.finish_reason === "content_filter");
+
   // A choice-less error frame after streamed text fails the call too: the text that came before
   // it must not turn the failure into a partial success. Only a Chat body is checked, whatever
   // the format name (Kiro, Gemini): the Claude and Responses parsers carry their own failures.
+  // Refusals carrying finish_reason="content_filter" stay on the HTTP 400 content_filter path below.
   const midStreamError =
-    parsedFromSSE?.body.object === "chat.completion" ? extractSSEErrorFrame(streamPayload) : null;
+    parsedFromSSE?.body.object === "chat.completion" && !hasContentFilterChoice
+      ? extractSSEErrorFrame(streamPayload)
+      : null;
   if (midStreamError) {
     return {
       kind: "invalid_sse",
@@ -158,6 +168,20 @@ function parseBufferedEventStream(
       looksLikeSSE: true,
       normalizedProviderPayload,
     };
+  }
+
+  const choices = parsedFromSSE.body.choices as Array<{ finish_reason?: string }> | undefined;
+  const filtered =
+    Array.isArray(choices) && choices.some((choice) => choice?.finish_reason === "content_filter");
+  const filterMessage = filtered ? extractSSEErrorMessage(streamPayload) : null;
+  if (filterMessage) {
+    Object.assign(
+      parsedFromSSE.body,
+      buildErrorBody(400, filterMessage, undefined, {
+        code: "content_filter",
+        type: "invalid_request_error",
+      })
+    );
   }
 
   // #18460 follow-up — carry the parser's cut-stream verdict onto the upstream Response

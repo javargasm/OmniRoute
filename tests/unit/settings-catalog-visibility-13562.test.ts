@@ -64,22 +64,27 @@ test("PATCH settings changes a warmed catalog immediately, independently and aft
     visible.some((id) => id.startsWith("auto/")),
     "auto baseline must exist"
   );
-  const variant = visible.find(
-    (id) => id.startsWith("no-think/") && id.includes("claude-opus-4-7")
+  assert.equal(
+    visible.some((id) => id.startsWith("no-think/")),
+    false,
+    "no-think/* variants must never be listed in /v1/models"
   );
-  assert.ok(variant, "no-thinking baseline must exist; do not skip this assertion");
-  const base = variant.slice("no-think/".length);
-  assert.ok(visible.includes(base));
+  const base = visible.find((id) => !id.startsWith("no-think/") && id.endsWith("/claude-opus-4-7"));
+  assert.ok(base, "base model must exist in catalog");
+  const variant = `no-think/${base}`;
 
   const first = await patch({ hideAutoCombos: true });
   assert.equal(first.hideAutoCombos, true);
   assert.equal(first.hideNoThinkVariants, false);
-  const onlyNoThink = await ids();
+  const withoutAuto = await ids();
   assert.equal(
-    onlyNoThink.some((id) => id.startsWith("auto/")),
+    withoutAuto.some((id) => id.startsWith("auto/")),
     false
   );
-  assert.ok(onlyNoThink.includes(variant));
+  assert.equal(
+    withoutAuto.some((id) => id.startsWith("no-think/")),
+    false
+  );
 
   await patch({ hideNoThinkVariants: true });
   const hidden = await ids();
@@ -105,31 +110,37 @@ test("PATCH settings changes a warmed catalog immediately, independently and aft
   assert.equal(
     applyNoThinkingAlias(explicit).applied,
     true,
-    "visibility does not disable alias resolution"
+    "omitting no-think/* from catalog listing does not disable explicit alias resolution"
   );
   assert.equal(explicit.model, base);
   await patch({ hideAutoCombos: false, hideNoThinkVariants: false });
   const restored = await ids();
   assert.ok(restored.some((id) => id.startsWith("auto/")));
-  assert.ok(restored.includes(variant));
+  assert.equal(
+    restored.some((id) => id.startsWith("no-think/")),
+    false
+  );
 });
 
-test("the final synced-effort pass respects hiding no-thinking variants", async () => {
+test("catalog post-filters never emit no-thinking variants", async () => {
   const base = {
     id: "cmd/claude-opus-4-7",
     owned_by: "command-code",
     capabilities: { effort_tiers: ["low", "high"] },
   };
   const context = { connections: [], prefixMode: "dual", aliasToProviderId: {} };
-  const visible = await applyCatalogPostFilters(
+  const defaultOut = await applyCatalogPostFilters(
     new Request("http://localhost/v1/models"),
     [base],
     context
   );
-  assert.ok(visible.some((model) => String(model.id).startsWith("no-think/")));
+  assert.equal(
+    defaultOut.some((model) => String(model.id).startsWith("no-think/")),
+    false
+  );
   const hidden = await applyCatalogPostFilters(new Request("http://localhost/v1/models"), [base], {
     ...context,
-    hideNoThinkVariants: true,
+    hideNoThinkVariants: false,
   });
   assert.equal(
     hidden.some((model) => String(model.id).startsWith("no-think/")),

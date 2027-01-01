@@ -167,6 +167,37 @@ function normalizeAdditionalTools(input: unknown): void {
   }
 }
 
+const CODEX_WEB_SEARCH_TOOL_TYPES: ReadonlySet<string> = new Set([
+  "web_search",
+  "web_search_preview",
+  "web_search_preview_2025_03_11",
+]);
+
+/**
+ * Codex rejects `web_search` tools whose `filters` object is empty, has an empty
+ * `allowed_domains` array, or carries unsupported keys such as `excluded_domains`.
+ * Keep only non-empty `allowed_domains` or drop `filters` entirely.
+ */
+function normalizeCodexWebSearchTool(tool: JsonRecord): void {
+  if (!("filters" in tool)) return;
+  if (!isPlainObject(tool.filters)) {
+    delete tool.filters;
+    return;
+  }
+  const rawAllowed = tool.filters.allowed_domains;
+  const allowedDomains = Array.isArray(rawAllowed)
+    ? rawAllowed
+        .filter((domain): domain is string => typeof domain === "string")
+        .map((domain) => domain.trim())
+        .filter((domain) => domain.length > 0)
+    : [];
+  if (allowedDomains.length > 0) {
+    tool.filters = { allowed_domains: allowedDomains };
+  } else {
+    delete tool.filters;
+  }
+}
+
 export function normalizeCodexTools(
   body: Record<string, unknown>,
   options?: {
@@ -238,6 +269,9 @@ export function normalizeCodexTools(
         // accounts, which can't run it server-side (upstream 400 otherwise).
         if (toolType === "image_generation" && options?.dropImageGeneration === true) {
           return false;
+        }
+        if (CODEX_WEB_SEARCH_TOOL_TYPES.has(toolType)) {
+          normalizeCodexWebSearchTool(tool);
         }
         return true;
       }

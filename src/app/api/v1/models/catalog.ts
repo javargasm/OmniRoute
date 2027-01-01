@@ -111,6 +111,7 @@ import {
   finalizeCatalogResponse,
   syntheticVariantListingIds,
 } from "./catalogResponse";
+import { applyCatalogModelNames } from "./catalogNames";
 import {
   forgetLaunchSessionForRequest,
   launchAnonymousRemoteRejection,
@@ -1620,6 +1621,7 @@ async function prepareCatalogBuild(
         const syncedOwnedBy = resolvePublicOwnerId(providerId, canonicalProviderId);
         const capabilityOwner = isOpenAICompatibleProvider(providerId) ? providerId : syncedOwnedBy;
         const syncedFields = {
+          name: sm.name,
           ...codexAstraSyncedFields(canonicalProviderId, sm),
           ...(sm.visibility ? { visibility: sm.visibility } : {}),
           ...(typeof sm.supportedInApi === "boolean"
@@ -2366,8 +2368,9 @@ async function prepareCatalogBuild(
   // We respect the same gating as the static/custom listing path: provider must be
   // active (or noAuth+unblocked), model must not be hidden, and the canonical alias
   // entry must not already exist (so we don't shadow combo / synced / custom rows).
+  let modelAliases: Record<string, unknown> = {};
   try {
-    const modelAliases = await getSelectableModelAliases();
+    modelAliases = await getSelectableModelAliases();
     const aliasBacked = extractAliasBackedModels(modelAliases);
     // One synced-catalog read per provider for the stale-target check below.
     const aliasTargetCatalogs = new Map<string, Promise<ActiveSyncedCatalog>>();
@@ -2562,10 +2565,24 @@ async function prepareCatalogBuild(
 
   // Legacy saved combos may use an auto/* id. Preserve them for listings
   // that suppress built-in auto rows, in their original saved order.
-  const modelsWithoutShadowing =
+  const namedModels = await applyCatalogModelNames(
+    models,
+    aliasToProviderId,
+    providerNodeIdByPrefix,
+    modelAliases
+  );
+  const namedSavedComboRows =
     savedComboRows.length !== providerRowStart - autoRowCount
-      ? [...savedComboRows, ...models.slice(providerRowStart)]
-      : undefined;
+      ? await applyCatalogModelNames(
+          savedComboRows,
+          aliasToProviderId,
+          providerNodeIdByPrefix,
+          modelAliases
+        )
+      : null;
+  const modelsWithoutShadowing = namedSavedComboRows
+    ? [...namedSavedComboRows, ...namedModels.slice(providerRowStart)]
+    : undefined;
   return {
     ...context,
     connectionsByProvider,
@@ -2578,7 +2595,7 @@ async function prepareCatalogBuild(
         !shouldHideByExposure(owner, id) &&
         !shouldHidePaid(owner, id)
     ),
-    models,
+    models: namedModels,
     autoRowCount,
     modelsWithoutShadowing,
     // Key scope has always checked the full listing ID, while the registry loop checks the raw ID.

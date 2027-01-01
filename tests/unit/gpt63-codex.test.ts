@@ -226,7 +226,7 @@ test("Claude, Chat and Responses preserve Astra's ID, omission, literal suffixes
   const routes = [
     [
       "messages",
-      messages.POST,
+      (request: Request) => messages.POST(request, undefined),
       { messages: prompt, max_tokens: 64 },
       { output_config: { effort: "max" } },
     ],
@@ -431,7 +431,7 @@ test("incompatible modes return a client error before accessing the network", as
       stream: true,
       credentials: {
         accessToken: "fixture",
-        astraCatalog: { id, status: "available", efforts: fixed, fast: false },
+        astraCatalog: { id, status: "available", efforts: levels, fast: false },
       },
     });
     assert.ok("response" in result);
@@ -456,6 +456,7 @@ test("Astra needs a live account and checks the advertised version and effective
     credentials: { astraCatalog: catalog },
   };
   assert.match(validateAstraRequest({ ...request, credentials: {} }, false, null) ?? "", /catalog/);
+  assert.match(validateAstraRequest(request, true, null) ?? "", /OAuth Responses transport/);
   for (const version of [
     "banana",
     "0.177",
@@ -716,6 +717,48 @@ test("catalog templates and client limits stay separate", async () => {
   ).models;
   assert.equal(small.context_window, 100_000);
   assert.equal(small.max_context_window, 100_000);
+});
+
+test("Astra 0.180.0 projects live fixed efforts and Fast only, not client orchestration", async () => {
+  const { buildCodexModelCatalog, readCatalogChatModels } =
+    await import("../../src/lib/cliTools/codexModelCatalog.ts");
+  const { codexAstraSyncedFields, shouldHideCodexAstra } =
+    await import("../../src/app/api/v1/models/catalogCodexAstra.ts");
+  const [live] = await sync(first.id, {
+    ...row,
+    supported_reasoning_levels: ["low", "high", "ultra", "persistent"],
+  });
+  assert.equal(shouldHideCodexAstra([{ ...live, discoverySource: "github" }]), true);
+  const fields = codexAstraSyncedFields("codex", live);
+  const template = {
+    ...row,
+    default_reasoning_level: "persistent",
+    service_tiers: [...row.service_tiers, { id: "ultrafast" }],
+    additional_speed_tiers: ["fast", "ultrafast"],
+  };
+  const [profile] = buildCodexModelCatalog(
+    { models: [template] },
+    readCatalogChatModels({
+      data: [{ id: "cx/" + id, ...fields }],
+    })
+  ).models;
+  assert.deepEqual(profile.supported_reasoning_levels, [{ effort: "low" }, { effort: "high" }]);
+  assert.equal(profile.default_reasoning_level, "low");
+  assert.equal(profile.tool_mode, "code_mode_only");
+  assert.deepEqual(profile.service_tiers, row.service_tiers);
+  assert.deepEqual(profile.additional_speed_tiers, ["fast"]);
+  assert.equal(profile.context_window, 272_000);
+  assert.equal(profile.max_context_window, 872_000);
+  const [restricted] = buildCodexModelCatalog({ models: [template] }, [
+    {
+      id: "cx/" + id,
+      supported_reasoning_levels: [],
+    },
+  ]).models;
+  assert.deepEqual(restricted.supported_reasoning_levels, []);
+  assert.equal(restricted.default_reasoning_level, undefined);
+  assert.deepEqual(restricted.service_tiers, []);
+  assert.deepEqual(restricted.additional_speed_tiers, []);
 });
 
 test("account catalogs distinguish plan, client, stale and rollout, with account-only retirement suggestions", async (t) => {

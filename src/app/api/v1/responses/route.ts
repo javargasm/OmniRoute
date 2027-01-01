@@ -1,4 +1,7 @@
 import { z } from "zod";
+import { reserveVideo } from "@/lib/astraVideo/admission";
+import { hasVideoAttachment } from "@/lib/astraVideo/detect";
+import { publishAdmittedVideo } from "@/sse/handlers/chat/astraIngress";
 import { handleChat } from "@/sse/handlers/chat";
 import { dispatchWithPersistentLifecycle } from "@/lib/responses/persistentLifecycle";
 import { maybeQueueQuotaSessionRecovery } from "@/lib/quota/quotaRecoveryEnqueue";
@@ -209,6 +212,9 @@ async function postHandler(request: any) {
       return finishAdmission(errorResponse(400, "Request body must be a JSON object"));
     }
     parsedBody = parsed.data;
+    const reservedVideo = await reserveVideo(request, parsedBody);
+    if (reservedVideo instanceof Response) return finishAdmission(reservedVideo);
+    if (reservedVideo) parsedBody = reservedVideo.body;
 
     const structuralAdmission = await admitChatStructure(parsedBody, admission.lease, {
       sessionId,
@@ -219,7 +225,7 @@ async function postHandler(request: any) {
       void logAdmissionRejection(structuralAdmission.response, {
         request,
         model: typeof parsedBody?.model === "string" && parsedBody.model ? parsedBody.model : "-",
-        requestBody: parsedBody ?? null,
+        requestBody: hasVideoAttachment(parsedBody) || reservedVideo ? null : (parsedBody ?? null),
         apiKeyId: null,
         apiKeyName: null,
         correlationId: resolveIncomingCorrelationId(request.headers.get("x-correlation-id")),
@@ -232,8 +238,7 @@ async function postHandler(request: any) {
     let guardResult;
     try {
       guardResult = injectionGuard(parsedBody);
-    } catch (error) {
-      console.error("[SECURITY] Injection guard error:", error);
+    } catch {
       return finishAdmission(
         new Response(JSON.stringify({ error: "Security check failed" }), {
           status: 500,
@@ -271,16 +276,25 @@ async function postHandler(request: any) {
     // client drops the connection if no bytes arrive within ~5s. Keep the connection
     // warm with transport comments plus sparse parser-visible events while the upstream
     // produces its first token (#2544). RESPONSES_TRANSPORT_KEEPALIVE_ENABLED sends only bytes.
-    const { request: resolved, body: resolvedBody } = await withCodexPreferredModel(
-      request,
-      parsedBody
-    );
+    const { request: resolved, body: resolvedBody } = reservedVideo
+      ? { request, body: parsedBody }
+      : await withCodexPreferredModel(request, parsedBody);
     const accept = String(request.headers?.get?.("accept") || "");
     const correlationId =
       resolveIncomingCorrelationId(request.headers.get("x-correlation-id")) ??
       resolveIncomingCorrelationId(request.headers.get("x-request-id")) ??
       generateRequestId();
     const wantsStreaming = resolveStreamFlag(resolvedBody?.stream, accept, "openai-responses");
+    if (reservedVideo) {
+      return await publishAdmittedVideo(
+        request,
+        reservedVideo,
+        admission.lease,
+        "responses",
+        wantsStreaming,
+        correlationId
+      );
+    }
     if (wantsStreaming) {
       const thresholdMs = resolveKeepaliveThreshold(resolvedBody?.model);
       const { signal: streamSignal, deadlineController } = createStreamDeadlineSignal(

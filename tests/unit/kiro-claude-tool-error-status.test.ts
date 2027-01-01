@@ -6,7 +6,9 @@
  * direct Claude tool_result block.
  */
 import test from "node:test";
+
 import assert from "node:assert/strict";
+import { toKiroToolUseId } from "../../open-sse/translator/request/openai-to-kiro/messageHelpers.ts";
 import { resetDbInstance } from "@/lib/db/core.ts";
 import { FORMATS } from "@omniroute/open-sse/translator/formats.ts";
 import { translateRequest } from "@omniroute/open-sse/translator/index.ts";
@@ -94,6 +96,11 @@ function kiroFromOpenAI(messages: unknown[]) {
   };
 }
 
+// Kiro tool ids are canonicalized to `tooluse_*` on the wire (toKiroToolUseId).
+const ORPHAN_FAILED_RE = new RegExp(
+  `\\[Tool Result \\(${toKiroToolUseId("t1")}\\)\\]\\n\\[tool_error: true\\]\\nboom`
+);
+
 test("an orphan failed tool result (truncated history) keeps the error marker in its text", () => {
   // No assistant tool call precedes the marked tool message, so the Kiro builder turns the
   // result into text. The text must still say the tool run failed.
@@ -104,7 +111,7 @@ test("an orphan failed tool result (truncated history) keeps the error marker in
     failed,
   ]).conversationState.currentMessage.userInputMessage;
   assert.equal(asCurrent.userInputMessageContext?.toolResults, undefined);
-  assert.match(asCurrent.content, /\[Tool Result \(t1\)\]\n\[tool_error: true\]\nboom/);
+  assert.match(asCurrent.content, ORPHAN_FAILED_RE);
 
   const asHistory = kiroFromOpenAI([
     { role: "user", content: "hi" },
@@ -113,11 +120,7 @@ test("an orphan failed tool result (truncated history) keeps the error marker in
     { role: "assistant", content: "noted" },
     { role: "user", content: "next" },
   ]).conversationState.history;
-  assert.ok(
-    asHistory.some((h) =>
-      /\[Tool Result \(t1\)\]\n\[tool_error: true\]\nboom/.test(h.userInputMessage?.content ?? "")
-    )
-  );
+  assert.ok(asHistory.some((h) => ORPHAN_FAILED_RE.test(h.userInputMessage?.content ?? "")));
 });
 
 test("an orphan successful tool result gets no error marker", () => {
@@ -126,6 +129,9 @@ test("an orphan successful tool result gets no error marker", () => {
     { role: "assistant", content: "sure" },
     { role: "tool", tool_call_id: "t1", content: "ok" },
   ]).conversationState.currentMessage.userInputMessage;
-  assert.match(current.content, /\[Tool Result \(t1\)\]\nok/);
+  assert.match(
+    current.content,
+    new RegExp(`\\[Tool Result \\(${toKiroToolUseId("t1")}\\)\\]\\nok`)
+  );
   assert.doesNotMatch(current.content, /tool_error/);
 });

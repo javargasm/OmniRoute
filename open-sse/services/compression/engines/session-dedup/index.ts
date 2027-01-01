@@ -198,49 +198,11 @@ function dedupeWithinMessage(
 
 type BlockOwner = { ownerMsgIdx: number; block: string };
 
-function indexFirstOwners(
-  msgTexts: Array<{ msgIdx: number; text: string }>,
-  minBlockChars: number
-): Map<string, BlockOwner> {
-  const firstSeen = new Map<string, BlockOwner>();
-
-  for (const { msgIdx, text } of msgTexts) {
-    const lines = text.split("\n");
-    const blocks = findSuffixBlocks(lines, minBlockChars);
-    for (const { block } of blocks) {
-      const sha = hashBlock(block);
-      if (!firstSeen.has(sha)) {
-        firstSeen.set(sha, { ownerMsgIdx: msgIdx, block });
-      }
-    }
-  }
-  return firstSeen;
-}
-
-function replaceLongestSharedSuffix(
-  text: string,
-  msgIdx: number,
-  minBlockChars: number,
-  firstSeen: ReadonlyMap<string, BlockOwner>
-): string | null {
-  // Increasing start lines yield strictly shorter suffixes, so the first match wins.
-  for (const { block } of findSuffixBlocks(text.split("\n"), minBlockChars)) {
-    const sha = hashBlock(block);
-    const owner = firstSeen.get(sha);
-    // Verify the exact text as well as the hash before referencing an earlier block.
-    if (!owner || owner.ownerMsgIdx >= msgIdx || owner.block !== block) continue;
-
-    const idx = text.indexOf(block);
-    if (idx !== -1) {
-      return text.slice(0, idx) + `[dedup:ref sha=${sha}]` + text.slice(idx + block.length);
-    }
-  }
-  return null;
-}
-
 /**
- * Runs two-pass dedup over an ordered list of (msgIdx, text) pairs.
- * Returns the replaced texts for duplicate messages, a reverse map, and a count.
+ * Runs single-pass dedup over an ordered list of (msgIdx, text) slots.
+ * Semantically equivalent to two-pass dedup (since `msgTexts` is in ascending
+ * `msgIdx` order and `findSuffixBlocks` emits strictly shorter suffixes), while
+ * avoiding redundant line splits and SHA-256 passes.
  */
 function dedupMessageTexts(
   msgTexts: IndexedTextSlot[],
@@ -270,17 +232,43 @@ function dedupMessageTexts(
     return { deduped, dedupCount };
   }
 
-  const firstSeen = indexFirstOwners(msgTexts, minBlockChars);
+  // Multi-message case: single-pass cross-turn dedup.
+  // `msgTexts` is emitted in ascending (messageIndex, slot) order by processMessages,
+  // so every earlier message is already registered in `firstSeen` when a later message
+  // is scanned. Current-turn messages are never rewritten and cannot own blocks for
+  // earlier messages, so they are skipped; protected earlier messages are still indexed
+  // as owners for subsequent non-live turns without being rewritten themselves.
+  const firstSeen = new Map<string, BlockOwner>();
 
-  // The current turn is never rewritten: a re-read tool result replaced by a marker
-  // reads to the model as a lost read, and it reads the file again another way.
-  // Likewise, the active user message stays intact while the assistant is still
-  // acting on it through intermediate tool calls.
   for (const slot of msgTexts) {
-    if (isLive(slot)) continue;
+    if (slot.messageIndex >= currentTurnStart) continue;
     const { msgIdx, text } = slot;
-    const result = replaceLongestSharedSuffix(text, msgIdx, minBlockChars, firstSeen);
-    if (result !== null) {
+    const live = isLive(slot);
+    const lines = text.split("\n");
+    const blocks = findSuffixBlocks(lines, minBlockChars);
+
+    // Increasing start lines yield strictly shorter suffixes, so the first earlier
+    // match is already the longest matching block.
+    let bestMatch: { block: string; sha: string } | null = null;
+    for (const { block } of blocks) {
+      const sha = hashBlock(block);
+      const owner = firstSeen.get(sha);
+      if (!owner) {
+        firstSeen.set(sha, { ownerMsgIdx: msgIdx, block });
+      } else if (!live && !bestMatch && owner.ownerMsgIdx < msgIdx && owner.block === block) {
+        // owner.block === block guards against a hash collision substituting a wrong marker.
+        bestMatch = { block, sha };
+      }
+    }
+
+    if (live || !bestMatch) continue;
+
+    const idx = text.indexOf(bestMatch.block);
+    if (idx !== -1) {
+      const result =
+        text.slice(0, idx) +
+        `[dedup:ref sha=${bestMatch.sha}]` +
+        text.slice(idx + bestMatch.block.length);
       deduped.set(msgIdx, result);
       dedupCount++;
     }
